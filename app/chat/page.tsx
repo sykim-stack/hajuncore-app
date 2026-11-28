@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import Sidebar from '@/components/Sidebar';
 import { MSG_TYPE_LABEL } from '@/types/hajun';
-import { CONTEXT_VIEW_DEFINITIONS, type ContextViewAnalysis, type ContextViewKey } from '@/lib/hajunContextViews';
+import { CONTEXT_VIEW_DEFINITIONS, KNOWN_YARD_ROOMS, suggestRoomKeyForView, type ContextViewAnalysis, type ContextViewKey } from '@/lib/hajunContextViews';
 
 type HermesInfo = {
   hasActionUnit: boolean;
@@ -183,6 +183,9 @@ export default function ChatPage() {
   const [viewAnalysis, setViewAnalysis] = useState<ContextViewAnalysis | null>(null);
   const [viewAnalysisStatus, setViewAnalysisStatus] = useState('');
   const [viewAnalysisLoading, setViewAnalysisLoading] = useState(false);
+  const [viewConfirmMap, setViewConfirmMap] = useState<Record<string, { selected: boolean; room_key: string }>>({});
+  const [viewConfirmSaving, setViewConfirmSaving] = useState(false);
+  const [viewConfirmStatus, setViewConfirmStatus] = useState('');
   const [synthAfter, setSynthAfter] = useState(true);
   const [roomMessages, setRoomMessages] = useState<RoomMessage[]>([]);
   const [roomMessagesLoading, setRoomMessagesLoading] = useState(false);
@@ -477,11 +480,66 @@ export default function ChatPage() {
         throw new Error('Hermes 분석 결과의 형식이 올바르지 않습니다. 원본은 이미 저장되어 있습니다.');
       }
       setViewAnalysis(analysis);
+      const initMap: Record<string, { selected: boolean; room_key: string }> = {};
+      for (const a of analysis.assignments) {
+        const suggested = suggestRoomKeyForView(a.view as ContextViewKey, analysis.related_project_refs || []) || '';
+        initMap[a.view] = { selected: true, room_key: suggested };
+      }
+      setViewConfirmMap(initMap);
+      setViewConfirmStatus('');
       setViewAnalysisStatus('분석 제안 도착 · 아직 원본이나 DB 연결을 변경하지 않았습니다.');
     } catch (e) {
       setViewAnalysisStatus(`원본은 저장됨 · View 분석 실패: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setViewAnalysisLoading(false);
+    }
+  };
+
+  const confirmSelectedViews = async () => {
+    if (!viewAnalysis || viewConfirmSaving) return;
+    const confirmed = viewAnalysis.assignments
+      .filter((a) => viewConfirmMap[a.view]?.selected)
+      .map((a) => ({
+        view: a.view,
+        room_key: (viewConfirmMap[a.view]?.room_key || '').trim(),
+        reason: a.reason,
+        evidence: a.evidence || [],
+        confidence: a.confidence,
+      }));
+    if (confirmed.length === 0) {
+      setViewConfirmStatus('승인할 View를 하나 이상 선택하세요. (제외는 저장하지 않습니다)');
+      return;
+    }
+    for (const c of confirmed) {
+      if (!c.room_key) {
+        setViewConfirmStatus(`${CONTEXT_VIEW_DEFINITIONS[c.view as ContextViewKey]?.label || c.view}: 방을 선택해야 합니다`);
+        return;
+      }
+    }
+    setViewConfirmSaving(true);
+    setViewConfirmStatus('선택한 View를 원본 참조로 연결하는 중…');
+    try {
+      const res = await fetch('/api/hajun?action=confirm_context_views', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source_message_id: viewAnalysis.source_message_id,
+          confirmed,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || json?._error) throw new Error(json?._error || `HTTP ${res.status}`);
+      const count = json?.payload?.created_count ?? 0;
+      const errs = Array.isArray(json?.payload?.errors) ? json.payload.errors as string[] : [];
+      setViewConfirmStatus(
+        errs.length
+          ? `✅ ${count}건 연결 · 일부 실패: ${errs.join(' | ')}`
+          : `✅ ${count}건 View 연결 완료 · 원본은 변경하지 않았습니다`
+      );
+    } catch (e) {
+      setViewConfirmStatus(`연결 실패: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setViewConfirmSaving(false);
     }
   };
 
@@ -844,22 +902,75 @@ export default function ChatPage() {
         {viewAnalysis && (
           <div style={{ marginTop: 12, padding: 12, border: '1px solid var(--accent)', borderRadius: 7, background: 'var(--bg3)' }}>
             <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 6 }}>Hermes · 세 마당 View 제안</div>
-            <div style={{ fontSize: 12, color: 'var(--text3)', marginBottom: 8 }}>원본 ID: {viewAnalysis.source_message_id} · 제안 전용</div>
+            <div style={{ fontSize: 12, color: 'var(--text3)', marginBottom: 8 }}>원본 ID: {viewAnalysis.source_message_id} · 사람 승인 후 연결</div>
             {viewAnalysis.assignments.length === 0 ? (
               <div style={{ fontSize: 13, color: 'var(--text2)' }}>{viewAnalysis.unclassified_reason || '분류 근거가 충분하지 않습니다.'}</div>
-            ) : viewAnalysis.assignments.map((item, index) => (
-              <div key={`${item.view}-${index}`} style={{ borderTop: '1px solid var(--border)', padding: '9px 0' }}>
-                <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 4 }}>
-                  {CONTEXT_VIEW_DEFINITIONS[item.view as ContextViewKey]?.label || item.view}
-                  <span style={{ color: 'var(--text3)', fontWeight: 400 }}> · 확신도 {item.confidence}</span>
+            ) : viewAnalysis.assignments.map((item, index) => {
+              const rooms = KNOWN_YARD_ROOMS[item.view as ContextViewKey] || [];
+              const sel = viewConfirmMap[item.view] || { selected: false, room_key: '' };
+              return (
+                <div key={`${item.view}-${index}`} style={{ borderTop: '1px solid var(--border)', padding: '9px 0' }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 700, marginBottom: 4 }}>
+                    <input
+                      type="checkbox"
+                      checked={!!sel.selected}
+                      onChange={(e) =>
+                        setViewConfirmMap((m) => ({
+                          ...m,
+                          [item.view]: { selected: e.target.checked, room_key: m[item.view]?.room_key || '' },
+                        }))
+                      }
+                    />
+                    {CONTEXT_VIEW_DEFINITIONS[item.view as ContextViewKey]?.label || item.view}
+                    <span style={{ color: 'var(--text3)', fontWeight: 400 }}> · 확신도 {item.confidence}</span>
+                  </label>
+                  <div style={{ fontSize: 13, lineHeight: 1.55 }}>{item.reason}</div>
+                  {item.evidence?.length > 0 && (
+                    <ul style={{ margin: '5px 0 0', paddingLeft: 18, fontSize: 12, color: 'var(--text2)' }}>
+                      {item.evidence.map((evidence, i) => <li key={i}>{evidence}</li>)}
+                    </ul>
+                  )}
+                  {sel.selected && (
+                    <div style={{ marginTop: 8 }}>
+                      <div style={{ fontSize: 12, color: 'var(--text2)', marginBottom: 4 }}>연결할 방 (기존 방만)</div>
+                      <select
+                        value={sel.room_key}
+                        onChange={(e) =>
+                          setViewConfirmMap((m) => ({
+                            ...m,
+                            [item.view]: { selected: true, room_key: e.target.value },
+                          }))
+                        }
+                        style={{ width: '100%', padding: '6px 8px', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg)', color: 'var(--text)', fontSize: 13 }}
+                      >
+                        <option value="">방 선택…</option>
+                        {rooms.map((rk) => (
+                          <option key={rk} value={rk}>{rk}</option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                 </div>
-                <div style={{ fontSize: 13, lineHeight: 1.55 }}>{item.reason}</div>
-                {item.evidence?.length > 0 && <ul style={{ margin: '5px 0 0', paddingLeft: 18, fontSize: 12, color: 'var(--text2)' }}>{item.evidence.map((evidence, i) => <li key={i}>{evidence}</li>)}</ul>}
-              </div>
-            ))}
+              );
+            })}
             {viewAnalysis.related_project_refs.length > 0 && <div style={{ fontSize: 12, marginTop: 6 }}>관련 프로젝트 후보: {viewAnalysis.related_project_refs.join(' · ')}</div>}
             {viewAnalysis.open_questions.length > 0 && <div style={{ fontSize: 12, color: 'var(--text2)', marginTop: 6 }}>확인 질문: {viewAnalysis.open_questions.join(' / ')}</div>}
-            <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 8 }}>사람 승인 전에는 View 연결을 저장하지 않습니다.</div>
+            {viewAnalysis.assignments.length > 0 && (
+              <button
+                type="button"
+                style={{ ...S.smallBtn, width: '100%', marginTop: 10, opacity: viewConfirmSaving ? 0.6 : 1 }}
+                disabled={viewConfirmSaving}
+                onClick={confirmSelectedViews}
+              >
+                {viewConfirmSaving ? '연결 중…' : '선택한 View 연결 (원본 유지)'}
+              </button>
+            )}
+            {viewConfirmStatus && (
+              <div style={{ fontSize: 12, marginTop: 8, color: viewConfirmStatus.includes('실패') ? 'var(--warn)' : 'var(--text2)' }}>
+                {viewConfirmStatus}
+              </div>
+            )}
+            <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 8 }}>체크 해제 = 제외(저장 안 함). 새 방·원본 수정 없음.</div>
           </div>
         )}
       </div>

@@ -24,7 +24,7 @@ import {
 } from '@/lib/hajunApiCore';
 import { evaluateHermesRule } from '@/lib/hermesRule';
 import { buildChatSystemPrompt } from '@/lib/buildChatSystemPrompt';
-import { buildContextViewAnalysisPrompt, CONTEXT_VIEW_KEYS, type ContextViewAnalysis } from '@/lib/hajunContextViews';
+import { buildContextViewAnalysisPrompt, CONTEXT_VIEW_KEYS, isKnownRoomKey, type ContextViewAnalysis, type ContextViewKey } from '@/lib/hajunContextViews';
 import { hermesRun } from '@/lib/hermesClient';
 
 async function callGroqWithFallback(
@@ -266,6 +266,136 @@ export async function POST(req: Request) {
       };
       return Response.json({
         payload: { analysis, hermes_session_id: run.session_id, duration_ms: run.duration_ms },
+        traceId,
+      }, { status: 200 });
+    }
+
+
+    // Human-only: approve suggested context views as understanding messages that ref the source.
+    // Never mutates the source row. Never creates rooms/tables. Skipped views are simply not stored.
+    if (action === 'confirm_context_views') {
+      const sourceMessageId =
+        typeof body.source_message_id === 'string' ? body.source_message_id.trim() : '';
+      if (!sourceMessageId) {
+        return Response.json({ _error: 'source_message_id가 필요합니다', traceId }, { status: 200 });
+      }
+
+      const sourceRows = await supabaseGet(
+        `hajun_messages?id=eq.${encodeURIComponent(sourceMessageId)}&select=id,content&limit=1`
+      );
+      const source = Array.isArray(sourceRows) ? sourceRows[0] : null;
+      if (!source || typeof source.id !== 'string') {
+        return Response.json({ _error: '원본 메시지를 찾을 수 없습니다', traceId }, { status: 200 });
+      }
+
+      const rawConfirmed = Array.isArray(body.confirmed) ? body.confirmed : null;
+      if (!rawConfirmed || rawConfirmed.length === 0) {
+        return Response.json({ _error: '승인할 View(confirmed)가 비어 있습니다', traceId }, { status: 200 });
+      }
+
+      type ConfirmItem = {
+        view: ContextViewKey;
+        room_key: string;
+        reason: string;
+        evidence: string[];
+        confidence: 'high' | 'medium' | 'low';
+      };
+      const items: ConfirmItem[] = [];
+      for (const row of rawConfirmed) {
+        if (!row || typeof row !== 'object') {
+          return Response.json({ _error: 'confirmed 항목 형식이 올바르지 않습니다', traceId }, { status: 200 });
+        }
+        const view = (row as { view?: string }).view;
+        const roomKey = typeof (row as { room_key?: string }).room_key === 'string'
+          ? (row as { room_key: string }).room_key.trim()
+          : '';
+        const reason = typeof (row as { reason?: string }).reason === 'string'
+          ? (row as { reason: string }).reason.trim()
+          : '';
+        const evidence = Array.isArray((row as { evidence?: unknown }).evidence)
+          ? (row as { evidence: unknown[] }).evidence.filter((e): e is string => typeof e === 'string')
+          : [];
+        const confidence = (row as { confidence?: string }).confidence;
+        if (!view || !CONTEXT_VIEW_KEYS.includes(view as ContextViewKey)) {
+          return Response.json({ _error: `허용되지 않은 view: ${String(view)}`, traceId }, { status: 200 });
+        }
+        if (!roomKey || !isKnownRoomKey(view as ContextViewKey, roomKey)) {
+          return Response.json({
+            _error: `마당 ${view}에 없는 방 키이거나 방이 지정되지 않았습니다: ${roomKey || '(empty)'}`,
+            traceId,
+          }, { status: 200 });
+        }
+        if (!reason) {
+          return Response.json({ _error: 'reason이 필요합니다', traceId }, { status: 200 });
+        }
+        if (!confidence || !['high', 'medium', 'low'].includes(confidence)) {
+          return Response.json({ _error: 'confidence가 올바르지 않습니다', traceId }, { status: 200 });
+        }
+        items.push({
+          view: view as ContextViewKey,
+          room_key: roomKey,
+          reason,
+          evidence,
+          confidence: confidence as 'high' | 'medium' | 'low',
+        });
+      }
+
+      const created: Array<Record<string, unknown>> = [];
+      const errors: string[] = [];
+      for (const item of items) {
+        const resolved = await getRoomByKeys(item.view, item.room_key);
+        if ('_error' in resolved) {
+          errors.push(`${item.view}/${item.room_key}: ${resolved._error}`);
+          continue;
+        }
+        const contentLines = [
+          `[맥락 View 승인] ${item.view} / ${item.room_key}`,
+          item.reason,
+          item.evidence.length ? `근거: ${item.evidence.join(' · ')}` : '',
+          `확신도: ${item.confidence}`,
+          `원본: ${sourceMessageId}`,
+        ].filter(Boolean);
+        const saved = await insertHajunMessage({
+          room_id: resolved.room.id,
+          author_type: 'human',
+          author_name: 'user',
+          msg_type: 'understanding',
+          content: contentLines.join('\n'),
+          ref_ids: [sourceMessageId],
+          metadata: {
+            entity_type: 'context_view_link',
+            view: item.view,
+            room_key: item.room_key,
+            source_message_id: sourceMessageId,
+            reason: item.reason,
+            evidence: item.evidence,
+            confidence: item.confidence,
+            confirmed_by_human: true,
+            confirmed_at: new Date().toISOString(),
+          },
+        });
+        if (saved._error) {
+          errors.push(`${item.view}/${item.room_key}: ${saved._error}`);
+          continue;
+        }
+        const row = (saved.data?.[0] || null) as Record<string, unknown> | null;
+        if (row) created.push(row);
+      }
+
+      if (created.length === 0) {
+        return Response.json({
+          _error: errors.join(' | ') || '승인 View 저장에 실패했습니다',
+          traceId,
+        }, { status: 200 });
+      }
+
+      return Response.json({
+        payload: {
+          source_message_id: sourceMessageId,
+          created,
+          created_count: created.length,
+          errors: errors.length ? errors : undefined,
+        },
         traceId,
       }, { status: 200 });
     }
