@@ -134,10 +134,7 @@ export function buildContextViewAnalysisPrompt(input: {
     input.sourceContent,
   ].join('\n\n');
 }
-<<<<<<< HEAD
 
-=======
->>>>>>> 7590c25 (feat(context-views): human confirm links views to existing rooms)
 /** Live yard room keys (read-only inventory, 2026-11-28). Do not create rooms from code. */
 export const KNOWN_YARD_ROOMS: Record<ContextViewKey, readonly string[]> = {
   gwanje: ['lang_meaning', 'dialogue_context', 'neighbor_link', 'life_space', 'state_memory'],
