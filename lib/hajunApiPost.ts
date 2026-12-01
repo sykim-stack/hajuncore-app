@@ -22,7 +22,6 @@ import {
   supabasePatch,
   getProductMessages,
 } from '@/lib/hajunApiCore';
-import { evaluateHermesRule } from '@/lib/hermesRule';
 import { buildChatSystemPrompt } from '@/lib/buildChatSystemPrompt';
 import { buildContextViewAnalysisPrompt, CONTEXT_VIEW_KEYS, isKnownRoomKey, type ContextViewAnalysis, type ContextViewKey } from '@/lib/hajunContextViews';
 import { hermesRun } from '@/lib/hermesClient';
@@ -105,6 +104,37 @@ async function callGroqWithFallback(
     }
   }
   return { _error: errors.slice(0, 3).join(' | ') || 'AI 호출 실패' };
+}
+
+// 인코딩 오염 감지 (모지바케)
+// UTF-8 한국어가 CP949/EUC-KR/Latin-1로 오해석될 때 나타나는 패턴
+const MOJIBAKE_PATTERNS = [
+  /\uFFFD/,                    // U+FFFD replacement char (인코딩 불능 문자의 확실한 지표)
+  /[罪死]/,                    // "죄송"→"죄·死" 전형 패턴 (실제 오염 데이터에서 확인됨)
+];
+
+function hasMojibake(text: string): boolean {
+  return MOJIBAKE_PATTERNS.some((re) => re.test(text));
+}
+
+// AI 입력 경로 보호: 오염 메시지를 격리 표시하고 원본은 건드리지 않음
+interface FilteredMessage extends Record<string, unknown> {
+  _mojibake: boolean;
+}
+
+function filterMojibakeForAIInput(
+  messages: Array<Record<string, unknown>>
+): { messages: FilteredMessage[]; excludedCount: number } {
+  let excludedCount = 0;
+  const filtered: FilteredMessage[] = messages.map((m) => {
+    const content = String(m.content || '');
+    if (hasMojibake(content)) {
+      excludedCount++;
+      return { ...m, content: '[오염된 원본 - AI 입력에서 격리됨]', _mojibake: true } as FilteredMessage;
+    }
+    return { ...m, _mojibake: false } as FilteredMessage;
+  });
+  return { messages: filtered, excludedCount };
 }
 
 function extractNameFromProductMessage(content: string, metadata?: Record<string, unknown> | null): string {
@@ -453,7 +483,9 @@ export async function POST(req: Request) {
       for (const m of all) {
         if (!refSet.has((m as { id: string }).id)) prioritized.push(m);
       }
-      const thread = [...prioritized].slice(0, 16).reverse();
+      const threadRaw = [...prioritized].slice(0, 16).reverse();
+      const threadResult = filterMojibakeForAIInput(threadRaw);
+      const thread: FilteredMessage[] = threadResult.messages;
       const prompt = [
         '당신은 하준아이 마당의 방에 참여한 AI(HajunAI)입니다.',
         '아래 방 기록과 참조 메시지만 근거로 한국어로 답하세요.',
@@ -462,10 +494,13 @@ export async function POST(req: Request) {
         refSet.size
           ? `우선 참조할 메시지 ID: ${[...refSet].join(', ')} — 이 글을 중심으로 답하세요.`
           : '특정 참조 없음 — 최근 방 기록 전체를 보고 답하세요.',
+        threadResult.excludedCount > 0
+          ? `[참고: 방 기록 중 ${threadResult.excludedCount}건이 인코딩 오염으로 AI 입력에서 격리되었습니다.]`
+          : '',
         '=== 방 기록 ===',
         thread
-          .map((m: { id?: string; author_name: string; msg_type: string; content: string }) => {
-            const mark = m.id && refSet.has(m.id) ? '★참조 ' : '';
+          .map((m: FilteredMessage) => {
+            const mark = (m.id as string | undefined) && refSet.has(m.id as string) ? '★참조 ' : '';
             return `${mark}[${m.author_name}/${m.msg_type}] ${m.content}`;
           })
           .join('\n'),
@@ -475,12 +510,13 @@ export async function POST(req: Request) {
       if (aiResult._error || !aiResult.text) {
         return Response.json({ _error: `AI 호출 실패: ${aiResult._error || '빈 응답'}`, traceId }, { status: 200 });
       }
+      const aiContent = aiResult.text.trim();
       const saved = await insertHajunMessage({
         room_id,
         author_type: 'ai',
         author_name: 'HajunAI',
         msg_type: 'answer',
-        content: aiResult.text.trim(),
+        content: aiContent,
         ref_ids: Array.isArray(ref_ids) ? ref_ids : [],
       });
       if (saved._error) return Response.json({ _error: saved._error, traceId }, { status: 200 });
@@ -501,43 +537,108 @@ export async function POST(req: Request) {
       if (!message || typeof message !== 'string' || message.trim() === '') {
         return Response.json({ _error: '메시지가 비어있습니다', traceId }, { status: 200 });
       }
+      if (hasMojibake(message.trim())) {
+        return Response.json({ _error: '입력 메시지 인코딩 오염 감지 (모지바케). 원본 보존을 위해 처리 보류.', traceId }, { status: 200 });
+      }
       if (!process.env.NVIDIA_API_KEY && !process.env.NIM_API_KEY && !GROQ_KEY && !GEMINI_KEY) {
         return Response.json({ _error: 'NVIDIA_API_KEY / GROQ_API_KEY / GEMINI_API_KEY 중 하나 필요', traceId }, { status: 200 });
       }
-      const [contextSummary, mindWorldSummary, opportunities, understandingText] = await Promise.all([
+      const [contextSummary, mindWorldSummary, opportunities, understandingResult] = await Promise.all([
         fetchContextSummary(), fetchMindWorldSummary(), fetchOpportunities(owner_key), fetchUnderstanding(),
       ]);
+      const understandingText: string = understandingResult.understanding || '';
+      const knowledge_unit_ids: string[] = understandingResult.knowledge_unit_ids || [];
 
-      // Hermes Phase 0 — 판단·제안만. 실행 금지 (ADR-HERMES-000)
-      // SPEC §3 표준 본문 + 기존 역할/맥락 + formatHermesHint (SPEC §4 조립)
-      const hermesJudgment = evaluateHermesRule({
-        utterance: message.trim(),
-        understanding: understandingText || null,
-      });
+      // 원본 메시지 기록 (최근 10건, 원본 ID 및 내용 일부 포함)
+      const rawRecentMsgs = await supabaseGet(
+        'hajun_messages?order=created_at.desc&limit=10&select=id,author_type,author_name,msg_type,content,created_at'
+      );
+      const recentMessagesRaw: Array<{ id: string; author_type: string; author_name: string; msg_type: string; content: string; created_at: string }> = Array.isArray(rawRecentMsgs)
+        ? rawRecentMsgs.map((m: Record<string, unknown>) => ({
+            id: String(m.id || ''),
+            author_type: String(m.author_type || ''),
+            author_name: String(m.author_name || ''),
+            msg_type: String(m.msg_type || ''),
+            content: String(m.content || ''),
+            created_at: String(m.created_at || ''),
+          }))
+        : [];
+      const recentMessagesResult = filterMojibakeForAIInput(recentMessagesRaw);
+      const recentMessages: FilteredMessage[] = recentMessagesResult.messages;
+
+      // 하준아이 순수 대화 — Hermes Phase 0 판단 개입 없음 (도구 사용 능력 없음)
       const systemPrompt = buildChatSystemPrompt({
         contextSummary,
         mindWorldSummary,
         understandingText: understandingText || null,
-        hermesJudgment,
       });
       const groqResult = await callGroq(systemPrompt, message.trim(), history);
       if (groqResult._error) return Response.json({ _error: groqResult._error, traceId }, { status: 200 });
       const { reply, observations } = parseReply(groqResult.text || '');
       if (opportunities.ids.length > 0) consumeOpportunities(opportunities.ids, 'shown');
+
+      // 메스(Hermes) 보조 분석 — 하준아이의 이해를 보완함 (선택적, 실패해도 하준아이 응답 유지)
+      let hermesInsight = '';
+      try {
+        const hermesResult = await hermesRun({
+          prompt: `[HajunAI 대화 맥락]
+사용자 메시지 (현재 입력): "${message.trim()}"
+HajunAI 응답 (현재 응답): "${reply}"
+
+[참조 맥락 정보 - HajunCore 시스템에서 생성]
+- contextSummary (개발 진행 맥락): ${contextSummary || '없음'}
+- understandingText (기존 이해 데이터): ${understandingText || '없음'}
+- knowledge_unit_ids (지식 단위 ID 목록): ${knowledge_unit_ids.length > 0 ? knowledge_unit_ids.join(', ') : '없음'}
+- recentMessages (원본 메시지 최근 10건): ${recentMessages.length > 0 ? recentMessages.map(m => `[${String(m.created_at).slice(0,16)}] ${String(m.author_type)}/${String(m.msg_type)} id=${String(m.id)} "${String(m.content).slice(0,200)}"`).join(' | ') : '없음'}
+${recentMessagesResult.excludedCount > 0 ? `[참고: 원본 메시지 중 ${recentMessagesResult.excludedCount}건이 인코딩 오염으로 Hermes 입력에서 격리되었습니다.]` : ''}
+
+[BRAINPOOL 정본 역할 기준 - HajunCore와 동일 참조]
+정본 권위: BRAINPOOL FOUNDATION DIRECTIVE v1.0 (철학, 상위) > BRAINPOOL_MASTER_PROMPT v2.0 (구현, 하위)
+
+역할 (정본 기준):
+- CoreNull: 공간·View·스위치 (마당·거실·방·서재, Message CRUD)
+- CoreChat: 맥락으로 해석 (대화 흐름·세션·참여 관계)
+- CoreRing: 언어·의미 레이어 (번역·채팅=학습)
+- CoreHub: 정본 미확정 (MASTER_PROMPT v2 §3 System Roles에 없음. 코드에서 "판단·공통 연결 허브"로 정의됨)
+- HajunAI: 관제이자 핵심 두뇌, 도구 사용·실행 능력 없음, 대화와 맥락 관제만 담당
+- CoreRing → Mind 연결: 의도적 보류 중 (CORENULL_STATUS.md line 62 "CoreChat·CoreRing 연동 고도화" 미완료, line 76 우선순위 3위. 장애 아님)
+- 흐름: CoreRing 점수 → CoreHub 이벤트 생성 → HajunAI 재활용·재생산
+
+정본에 없는 내용은 추측으로 확정하지 않음.
+
+[메스에게]
+HajunCore의 답변을 검증하는 데 그치지 마라.
+동일한 정본과 원본을 독립적으로 탐색하고 이해하라.
+HajunCore의 해석이 틀렸다면 지적하고, 메스 자신의 해석이 틀렸다면 그것도 수정하라.
+두 이해가 다르면 차이를 보존하고 근거를 제시하라.
+최종 판단은 사용자에게 맡긴다.
+
+위 내용은 HajunCore가 현재 참조하는 맥락 정보입니다.
+사용자 메시지와 HajunAI 응답, 그리고 위의 맥락 정보를 바탕으로 BRAINPOOL 세계에서 추가로 확인해야 할 사항이나 문제점을 분석해 주세요.
+참조 맥락 정보가 비어 있다면, 사용자 메시지와 HajunAI 응답만으로 분석해 주세요.`,
+          source: 'hajun-chat-consultation',
+          timeout_ms: 600_000,
+        });
+        if (!hermesResult._error && hermesResult.text) {
+          hermesInsight = hermesResult.text.trim();
+        }
+      } catch {
+        // Hermes 호출 실패 시 하준아이 응답만 유지
+      }
+
+      const finalReply = hermesInsight
+        ? `${reply}\n\n[메스 보조 분석]\n${hermesInsight}`
+        : reply;
+
       saveConversation({
         source_ai: 'HajunAI',
-        original_message: `[사용자] ${message}\n[HajunAI] ${reply}`,
-        summary: reply.slice(0, 100),
+        original_message: `[사용자] ${message}\\n[HajunAI] ${finalReply}`,
+        summary: finalReply.slice(0, 100),
         keywords: ['chat', 'hajunai'],
       });
       return Response.json({
-        reply,
+        reply: finalReply,
         observations,
-        hermes: {
-          hasActionUnit: hermesJudgment.hasActionUnit,
-          candidates: hermesJudgment.candidates,
-          primary: hermesJudgment.primary,
-        },
         traceId,
       });
     }

@@ -109,6 +109,10 @@ function isChitchat(text: string): boolean {
     '고마워',
     '감사',
     'ㄱㅅ',
+    '하준아이',
+    '하준아이?',
+    '메스',
+    '메스?',
   ];
   return greetings.some((g) => t === g || t.startsWith(g));
 }
@@ -116,6 +120,7 @@ function isChitchat(text: string): boolean {
 /**
  * 변화 신호만 인정.
  * 이전 버전 길이 기반(≥8) 인정이 날씨 등 false positive를 만들었음.
+ * 단순 확인·호출(예: "하준아이?")은 변화 신호로 인정하지 않음.
  */
 function detectChange(text: string, _understanding: string): boolean {
   const changeSignals = [
@@ -136,7 +141,6 @@ function detectChange(text: string, _understanding: string): boolean {
     /확인/,
     /연결/,
     /관련/,
-    /\?/,
   ];
   return changeSignals.some((re) => re.test(text));
 }
