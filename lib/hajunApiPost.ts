@@ -22,8 +22,9 @@ import {
   supabasePatch,
   getProductMessages,
 } from '@/lib/hajunApiCore';
-import { evaluateHermesRule } from '@/lib/hermesRule';
 import { buildChatSystemPrompt } from '@/lib/buildChatSystemPrompt';
+import { buildContextViewAnalysisPrompt, CONTEXT_VIEW_KEYS, isKnownRoomKey, type ContextViewAnalysis, type ContextViewKey } from '@/lib/hajunContextViews';
+import { hermesRun } from '@/lib/hermesClient';
 
 async function callGroqWithFallback(
   prompt: string,
@@ -103,6 +104,37 @@ async function callGroqWithFallback(
     }
   }
   return { _error: errors.slice(0, 3).join(' | ') || 'AI 호출 실패' };
+}
+
+// 인코딩 오염 감지 (모지바케)
+// UTF-8 한국어가 CP949/EUC-KR/Latin-1로 오해석될 때 나타나는 패턴
+const MOJIBAKE_PATTERNS = [
+  /\uFFFD/,                    // U+FFFD replacement char (인코딩 불능 문자의 확실한 지표)
+  /[罪死]/,                    // "죄송"→"죄·死" 전형 패턴 (실제 오염 데이터에서 확인됨)
+];
+
+function hasMojibake(text: string): boolean {
+  return MOJIBAKE_PATTERNS.some((re) => re.test(text));
+}
+
+// AI 입력 경로 보호: 오염 메시지를 격리 표시하고 원본은 건드리지 않음
+interface FilteredMessage extends Record<string, unknown> {
+  _mojibake: boolean;
+}
+
+function filterMojibakeForAIInput(
+  messages: Array<Record<string, unknown>>
+): { messages: FilteredMessage[]; excludedCount: number } {
+  let excludedCount = 0;
+  const filtered: FilteredMessage[] = messages.map((m) => {
+    const content = String(m.content || '');
+    if (hasMojibake(content)) {
+      excludedCount++;
+      return { ...m, content: '[오염된 원본 - AI 입력에서 격리됨]', _mojibake: true } as FilteredMessage;
+    }
+    return { ...m, _mojibake: false } as FilteredMessage;
+  });
+  return { messages: filtered, excludedCount };
 }
 
 function extractNameFromProductMessage(content: string, metadata?: Record<string, unknown> | null): string {
@@ -188,6 +220,216 @@ export async function POST(req: Request) {
     const rawBody = await req.text();
     const body = JSON.parse(rawBody.replace(/^\uFEFF/, ''));
 
+    if (action === 'analyze_context_views') {
+      const sourceMessageId =
+        typeof body.source_message_id === 'string' ? body.source_message_id.trim() : '';
+      if (!sourceMessageId) {
+        return Response.json({ _error: 'source_message_id가 필요합니다', traceId }, { status: 200 });
+      }
+
+      // 분석 대상은 이미 저장된 원본 메시지 한 건으로 한정한다.
+      const sourceRows = await supabaseGet(
+        `hajun_messages?id=eq.${encodeURIComponent(sourceMessageId)}&select=id,content,msg_type,created_at&limit=1`
+      );
+      const source = Array.isArray(sourceRows) ? sourceRows[0] : null;
+      if (!source || typeof source.content !== 'string') {
+        return Response.json({ _error: '분석할 원본 메시지를 찾을 수 없습니다', traceId }, { status: 200 });
+      }
+
+      const prompt = buildContextViewAnalysisPrompt({
+        sourceMessageId: String(source.id),
+        sourceContent: source.content,
+        sourceType: typeof source.msg_type === 'string' ? source.msg_type : undefined,
+        sourceCreatedAt: typeof source.created_at === 'string' ? source.created_at : undefined,
+      });
+      const run = await hermesRun({
+        prompt,
+        source: 'hajun-context-view-analysis',
+        timeout_ms: 600_000,
+      });
+      if (run._error || !run.text) {
+        return Response.json({ _error: run._error || 'Hermes 분석 결과가 비어 있습니다', traceId }, { status: 200 });
+      }
+
+      // Hermes 응답은 JSON만 허용한다. 저장이나 연결 작업은 이 경로에서 수행하지 않는다.
+      const jsonText = run.text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(jsonText);
+      } catch {
+        return Response.json({
+          _error: 'Hermes가 유효한 JSON 분석 결과를 반환하지 않았습니다',
+          traceId,
+          analysis_text: run.text.slice(0, 4000),
+        }, { status: 200 });
+      }
+
+      const candidate = parsed as Partial<ContextViewAnalysis>;
+      if (
+        candidate.source_message_id !== sourceMessageId ||
+        !Array.isArray(candidate.assignments) ||
+        !Array.isArray(candidate.related_project_refs) ||
+        !Array.isArray(candidate.open_questions)
+      ) {
+        return Response.json({ _error: '분석 결과의 필수 구조가 올바르지 않습니다', traceId }, { status: 200 });
+      }
+
+      const assignments = candidate.assignments.filter((item) =>
+        !!item &&
+        typeof item === 'object' &&
+        CONTEXT_VIEW_KEYS.includes(item.view) &&
+        typeof item.reason === 'string' &&
+        Array.isArray(item.evidence) &&
+        item.evidence.every((entry) => typeof entry === 'string') &&
+        ['high', 'medium', 'low'].includes(item.confidence)
+      );
+      if (assignments.length !== candidate.assignments.length) {
+        return Response.json({ _error: '분석 결과에 허용되지 않은 View 또는 필드가 있습니다', traceId }, { status: 200 });
+      }
+
+      const analysis: ContextViewAnalysis = {
+        source_message_id: sourceMessageId,
+        assignments,
+        unclassified_reason: typeof candidate.unclassified_reason === 'string' ? candidate.unclassified_reason : '',
+        related_project_refs: candidate.related_project_refs.filter((item): item is string => typeof item === 'string'),
+        open_questions: candidate.open_questions.filter((item): item is string => typeof item === 'string'),
+      };
+      return Response.json({
+        payload: { analysis, hermes_session_id: run.session_id, duration_ms: run.duration_ms },
+        traceId,
+      }, { status: 200 });
+    }
+
+
+    // Human-only: approve suggested context views as understanding messages that ref the source.
+    // Never mutates the source row. Never creates rooms/tables. Skipped views are simply not stored.
+    if (action === 'confirm_context_views') {
+      const sourceMessageId =
+        typeof body.source_message_id === 'string' ? body.source_message_id.trim() : '';
+      if (!sourceMessageId) {
+        return Response.json({ _error: 'source_message_id가 필요합니다', traceId }, { status: 200 });
+      }
+
+      const sourceRows = await supabaseGet(
+        `hajun_messages?id=eq.${encodeURIComponent(sourceMessageId)}&select=id,content&limit=1`
+      );
+      const source = Array.isArray(sourceRows) ? sourceRows[0] : null;
+      if (!source || typeof source.id !== 'string') {
+        return Response.json({ _error: '원본 메시지를 찾을 수 없습니다', traceId }, { status: 200 });
+      }
+
+      const rawConfirmed = Array.isArray(body.confirmed) ? body.confirmed : null;
+      if (!rawConfirmed || rawConfirmed.length === 0) {
+        return Response.json({ _error: '승인할 View(confirmed)가 비어 있습니다', traceId }, { status: 200 });
+      }
+
+      type ConfirmItem = {
+        view: ContextViewKey;
+        room_key: string;
+        reason: string;
+        evidence: string[];
+        confidence: 'high' | 'medium' | 'low';
+      };
+      const items: ConfirmItem[] = [];
+      for (const row of rawConfirmed) {
+        if (!row || typeof row !== 'object') {
+          return Response.json({ _error: 'confirmed 항목 형식이 올바르지 않습니다', traceId }, { status: 200 });
+        }
+        const view = (row as { view?: string }).view;
+        const roomKey = typeof (row as { room_key?: string }).room_key === 'string'
+          ? (row as { room_key: string }).room_key.trim()
+          : '';
+        const reason = typeof (row as { reason?: string }).reason === 'string'
+          ? (row as { reason: string }).reason.trim()
+          : '';
+        const evidence = Array.isArray((row as { evidence?: unknown }).evidence)
+          ? (row as { evidence: unknown[] }).evidence.filter((e): e is string => typeof e === 'string')
+          : [];
+        const confidence = (row as { confidence?: string }).confidence;
+        if (!view || !CONTEXT_VIEW_KEYS.includes(view as ContextViewKey)) {
+          return Response.json({ _error: `허용되지 않은 view: ${String(view)}`, traceId }, { status: 200 });
+        }
+        if (!roomKey || !isKnownRoomKey(view as ContextViewKey, roomKey)) {
+          return Response.json({
+            _error: `마당 ${view}에 없는 방 키이거나 방이 지정되지 않았습니다: ${roomKey || '(empty)'}`,
+            traceId,
+          }, { status: 200 });
+        }
+        if (!reason) {
+          return Response.json({ _error: 'reason이 필요합니다', traceId }, { status: 200 });
+        }
+        if (!confidence || !['high', 'medium', 'low'].includes(confidence)) {
+          return Response.json({ _error: 'confidence가 올바르지 않습니다', traceId }, { status: 200 });
+        }
+        items.push({
+          view: view as ContextViewKey,
+          room_key: roomKey,
+          reason,
+          evidence,
+          confidence: confidence as 'high' | 'medium' | 'low',
+        });
+      }
+
+      const created: Array<Record<string, unknown>> = [];
+      const errors: string[] = [];
+      for (const item of items) {
+        const resolved = await getRoomByKeys(item.view, item.room_key);
+        if ('_error' in resolved) {
+          errors.push(`${item.view}/${item.room_key}: ${resolved._error}`);
+          continue;
+        }
+        const contentLines = [
+          `[맥락 View 승인] ${item.view} / ${item.room_key}`,
+          item.reason,
+          item.evidence.length ? `근거: ${item.evidence.join(' · ')}` : '',
+          `확신도: ${item.confidence}`,
+          `원본: ${sourceMessageId}`,
+        ].filter(Boolean);
+        const saved = await insertHajunMessage({
+          room_id: resolved.room.id,
+          author_type: 'human',
+          author_name: 'user',
+          msg_type: 'understanding',
+          content: contentLines.join('\n'),
+          ref_ids: [sourceMessageId],
+          metadata: {
+            entity_type: 'context_view_link',
+            view: item.view,
+            room_key: item.room_key,
+            source_message_id: sourceMessageId,
+            reason: item.reason,
+            evidence: item.evidence,
+            confidence: item.confidence,
+            confirmed_by_human: true,
+            confirmed_at: new Date().toISOString(),
+          },
+        });
+        if (saved._error) {
+          errors.push(`${item.view}/${item.room_key}: ${saved._error}`);
+          continue;
+        }
+        const row = (saved.data?.[0] || null) as Record<string, unknown> | null;
+        if (row) created.push(row);
+      }
+
+      if (created.length === 0) {
+        return Response.json({
+          _error: errors.join(' | ') || '승인 View 저장에 실패했습니다',
+          traceId,
+        }, { status: 200 });
+      }
+
+      return Response.json({
+        payload: {
+          source_message_id: sourceMessageId,
+          created,
+          created_count: created.length,
+          errors: errors.length ? errors : undefined,
+        },
+        traceId,
+      }, { status: 200 });
+    }
+
     if (action === 'post_message') {
       let { room_id, author_type, author_name, msg_type, content, ref_ids = [], metadata, yard_key, room_key } = body as {
         room_id?: string; yard_key?: string; room_key?: string; author_type?: string; author_name?: string;
@@ -241,7 +483,9 @@ export async function POST(req: Request) {
       for (const m of all) {
         if (!refSet.has((m as { id: string }).id)) prioritized.push(m);
       }
-      const thread = [...prioritized].slice(0, 16).reverse();
+      const threadRaw = [...prioritized].slice(0, 16).reverse();
+      const threadResult = filterMojibakeForAIInput(threadRaw);
+      const thread: FilteredMessage[] = threadResult.messages;
       const prompt = [
         '당신은 하준아이 마당의 방에 참여한 AI(HajunAI)입니다.',
         '아래 방 기록과 참조 메시지만 근거로 한국어로 답하세요.',
@@ -250,10 +494,13 @@ export async function POST(req: Request) {
         refSet.size
           ? `우선 참조할 메시지 ID: ${[...refSet].join(', ')} — 이 글을 중심으로 답하세요.`
           : '특정 참조 없음 — 최근 방 기록 전체를 보고 답하세요.',
+        threadResult.excludedCount > 0
+          ? `[참고: 방 기록 중 ${threadResult.excludedCount}건이 인코딩 오염으로 AI 입력에서 격리되었습니다.]`
+          : '',
         '=== 방 기록 ===',
         thread
-          .map((m: { id?: string; author_name: string; msg_type: string; content: string }) => {
-            const mark = m.id && refSet.has(m.id) ? '★참조 ' : '';
+          .map((m: FilteredMessage) => {
+            const mark = (m.id as string | undefined) && refSet.has(m.id as string) ? '★참조 ' : '';
             return `${mark}[${m.author_name}/${m.msg_type}] ${m.content}`;
           })
           .join('\n'),
@@ -263,12 +510,13 @@ export async function POST(req: Request) {
       if (aiResult._error || !aiResult.text) {
         return Response.json({ _error: `AI 호출 실패: ${aiResult._error || '빈 응답'}`, traceId }, { status: 200 });
       }
+      const aiContent = aiResult.text.trim();
       const saved = await insertHajunMessage({
         room_id,
         author_type: 'ai',
         author_name: 'HajunAI',
         msg_type: 'answer',
-        content: aiResult.text.trim(),
+        content: aiContent,
         ref_ids: Array.isArray(ref_ids) ? ref_ids : [],
       });
       if (saved._error) return Response.json({ _error: saved._error, traceId }, { status: 200 });
@@ -289,43 +537,108 @@ export async function POST(req: Request) {
       if (!message || typeof message !== 'string' || message.trim() === '') {
         return Response.json({ _error: '메시지가 비어있습니다', traceId }, { status: 200 });
       }
+      if (hasMojibake(message.trim())) {
+        return Response.json({ _error: '입력 메시지 인코딩 오염 감지 (모지바케). 원본 보존을 위해 처리 보류.', traceId }, { status: 200 });
+      }
       if (!process.env.NVIDIA_API_KEY && !process.env.NIM_API_KEY && !GROQ_KEY && !GEMINI_KEY) {
         return Response.json({ _error: 'NVIDIA_API_KEY / GROQ_API_KEY / GEMINI_API_KEY 중 하나 필요', traceId }, { status: 200 });
       }
-      const [contextSummary, mindWorldSummary, opportunities, understandingText] = await Promise.all([
+      const [contextSummary, mindWorldSummary, opportunities, understandingResult] = await Promise.all([
         fetchContextSummary(), fetchMindWorldSummary(), fetchOpportunities(owner_key), fetchUnderstanding(),
       ]);
+      const understandingText: string = understandingResult.understanding || '';
+      const knowledge_unit_ids: string[] = understandingResult.knowledge_unit_ids || [];
 
-      // Hermes Phase 0 — 판단·제안만. 실행 금지 (ADR-HERMES-000)
-      // SPEC §3 표준 본문 + 기존 역할/맥락 + formatHermesHint (SPEC §4 조립)
-      const hermesJudgment = evaluateHermesRule({
-        utterance: message.trim(),
-        understanding: understandingText || null,
-      });
+      // 원본 메시지 기록 (최근 10건, 원본 ID 및 내용 일부 포함)
+      const rawRecentMsgs = await supabaseGet(
+        'hajun_messages?order=created_at.desc&limit=10&select=id,author_type,author_name,msg_type,content,created_at'
+      );
+      const recentMessagesRaw: Array<{ id: string; author_type: string; author_name: string; msg_type: string; content: string; created_at: string }> = Array.isArray(rawRecentMsgs)
+        ? rawRecentMsgs.map((m: Record<string, unknown>) => ({
+            id: String(m.id || ''),
+            author_type: String(m.author_type || ''),
+            author_name: String(m.author_name || ''),
+            msg_type: String(m.msg_type || ''),
+            content: String(m.content || ''),
+            created_at: String(m.created_at || ''),
+          }))
+        : [];
+      const recentMessagesResult = filterMojibakeForAIInput(recentMessagesRaw);
+      const recentMessages: FilteredMessage[] = recentMessagesResult.messages;
+
+      // 하준아이 순수 대화 — Hermes Phase 0 판단 개입 없음 (도구 사용 능력 없음)
       const systemPrompt = buildChatSystemPrompt({
         contextSummary,
         mindWorldSummary,
         understandingText: understandingText || null,
-        hermesJudgment,
       });
       const groqResult = await callGroq(systemPrompt, message.trim(), history);
       if (groqResult._error) return Response.json({ _error: groqResult._error, traceId }, { status: 200 });
       const { reply, observations } = parseReply(groqResult.text || '');
       if (opportunities.ids.length > 0) consumeOpportunities(opportunities.ids, 'shown');
+
+      // 메스(Hermes) 보조 분석 — 하준아이의 이해를 보완함 (선택적, 실패해도 하준아이 응답 유지)
+      let hermesInsight = '';
+      try {
+        const hermesResult = await hermesRun({
+          prompt: `[HajunAI 대화 맥락]
+사용자 메시지 (현재 입력): "${message.trim()}"
+HajunAI 응답 (현재 응답): "${reply}"
+
+[참조 맥락 정보 - HajunCore 시스템에서 생성]
+- contextSummary (개발 진행 맥락): ${contextSummary || '없음'}
+- understandingText (기존 이해 데이터): ${understandingText || '없음'}
+- knowledge_unit_ids (지식 단위 ID 목록): ${knowledge_unit_ids.length > 0 ? knowledge_unit_ids.join(', ') : '없음'}
+- recentMessages (원본 메시지 최근 10건): ${recentMessages.length > 0 ? recentMessages.map(m => `[${String(m.created_at).slice(0,16)}] ${String(m.author_type)}/${String(m.msg_type)} id=${String(m.id)} "${String(m.content).slice(0,200)}"`).join(' | ') : '없음'}
+${recentMessagesResult.excludedCount > 0 ? `[참고: 원본 메시지 중 ${recentMessagesResult.excludedCount}건이 인코딩 오염으로 Hermes 입력에서 격리되었습니다.]` : ''}
+
+[BRAINPOOL 정본 역할 기준 - HajunCore와 동일 참조]
+정본 권위: BRAINPOOL FOUNDATION DIRECTIVE v1.0 (철학, 상위) > BRAINPOOL_MASTER_PROMPT v2.0 (구현, 하위)
+
+역할 (정본 기준):
+- CoreNull: 공간·View·스위치 (마당·거실·방·서재, Message CRUD)
+- CoreChat: 맥락으로 해석 (대화 흐름·세션·참여 관계)
+- CoreRing: 언어·의미 레이어 (번역·채팅=학습)
+- CoreHub: 정본 미확정 (MASTER_PROMPT v2 §3 System Roles에 없음. 코드에서 "판단·공통 연결 허브"로 정의됨)
+- HajunAI: 관제이자 핵심 두뇌, 도구 사용·실행 능력 없음, 대화와 맥락 관제만 담당
+- CoreRing → Mind 연결: 의도적 보류 중 (CORENULL_STATUS.md line 62 "CoreChat·CoreRing 연동 고도화" 미완료, line 76 우선순위 3위. 장애 아님)
+- 흐름: CoreRing 점수 → CoreHub 이벤트 생성 → HajunAI 재활용·재생산
+
+정본에 없는 내용은 추측으로 확정하지 않음.
+
+[메스에게]
+HajunCore의 답변을 검증하는 데 그치지 마라.
+동일한 정본과 원본을 독립적으로 탐색하고 이해하라.
+HajunCore의 해석이 틀렸다면 지적하고, 메스 자신의 해석이 틀렸다면 그것도 수정하라.
+두 이해가 다르면 차이를 보존하고 근거를 제시하라.
+최종 판단은 사용자에게 맡긴다.
+
+위 내용은 HajunCore가 현재 참조하는 맥락 정보입니다.
+사용자 메시지와 HajunAI 응답, 그리고 위의 맥락 정보를 바탕으로 BRAINPOOL 세계에서 추가로 확인해야 할 사항이나 문제점을 분석해 주세요.
+참조 맥락 정보가 비어 있다면, 사용자 메시지와 HajunAI 응답만으로 분석해 주세요.`,
+          source: 'hajun-chat-consultation',
+          timeout_ms: 600_000,
+        });
+        if (!hermesResult._error && hermesResult.text) {
+          hermesInsight = hermesResult.text.trim();
+        }
+      } catch {
+        // Hermes 호출 실패 시 하준아이 응답만 유지
+      }
+
+      const finalReply = hermesInsight
+        ? `${reply}\n\n[메스 보조 분석]\n${hermesInsight}`
+        : reply;
+
       saveConversation({
         source_ai: 'HajunAI',
-        original_message: `[사용자] ${message}\n[HajunAI] ${reply}`,
-        summary: reply.slice(0, 100),
+        original_message: `[사용자] ${message}\\n[HajunAI] ${finalReply}`,
+        summary: finalReply.slice(0, 100),
         keywords: ['chat', 'hajunai'],
       });
       return Response.json({
-        reply,
+        reply: finalReply,
         observations,
-        hermes: {
-          hasActionUnit: hermesJudgment.hasActionUnit,
-          candidates: hermesJudgment.candidates,
-          primary: hermesJudgment.primary,
-        },
         traceId,
       });
     }

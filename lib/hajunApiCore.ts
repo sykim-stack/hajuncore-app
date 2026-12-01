@@ -242,6 +242,10 @@ export async function fetchContextSummary(): Promise<string> {
     if (c.summary)        parts.push(`요약: ${c.summary}`);
     if (Array.isArray(c.next_tasks) && c.next_tasks.length > 0)
       parts.push(`다음 작업:\n${c.next_tasks.map((t: string) => `  - ${t}`).join('\n')}`);
+    if (Array.isArray(c.completed_tasks) && c.completed_tasks.length > 0)
+      parts.push(`완료된 작업:\n${c.completed_tasks.map((t: string) => `  - ${t}`).join('\n')}`);
+    if (c.architecture)   parts.push(`아키텍처: ${c.architecture}`);
+    if (c.risks)          parts.push(`리스크: ${c.risks}`);
     return parts.join('\n') || '맥락 데이터 파싱 실패';
   } catch {
     return '개발 맥락 조회 실패';
