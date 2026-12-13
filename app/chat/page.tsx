@@ -168,7 +168,10 @@ export default function ChatPage() {
   const [hasDraft, setHasDraft]   = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
   const [panelOpen, setPanelOpen] = useState(false);
+  // owner: 사람 단위 Platform Identity (SHARED-OWNER-001, corenull_owner_key).
+  // device: 이 기기 식별자. 둘은 분리한다 — device_id를 owner로 쓰지 않는다.
   const [ownerKey, setOwnerKey]   = useState('');
+  const [deviceId, setDeviceId]   = useState('');
 
   const [yards, setYards]           = useState<YardOpt[]>([]);
   const [rooms, setRooms]           = useState<RoomOpt[]>([]);
@@ -227,12 +230,17 @@ export default function ChatPage() {
   useEffect(() => {
     setMessages(loadMessages());
     setHydrated(true);
-    let deviceId = localStorage.getItem('device_id');
-    if (!deviceId) {
-      deviceId = 'device_' + crypto.randomUUID();
-      localStorage.setItem('device_id', deviceId);
+    let storedDeviceId = localStorage.getItem('device_id');
+    if (!storedDeviceId) {
+      storedDeviceId = 'device_' + crypto.randomUUID();
+      localStorage.setItem('device_id', storedDeviceId);
     }
-    setOwnerKey(deviceId);
+    setDeviceId(storedDeviceId);
+    // owner_key는 CoreNull과 같은 키에서만 읽는다. 없으면 owner 미연결 상태로 두고
+    // device_id로 폴백하지 않는다 (같은 사람이 앱마다 다른 owner가 되는 문제 방지).
+    // 채팅은 device 식별만으로 계속 동작하고, CoreHub opportunities 조회는
+    // owner_key가 있을 때만 서버에서 수행된다.
+    setOwnerKey(localStorage.getItem('corenull_owner_key')?.trim() || '');
   }, []);
 
   useEffect(() => { if (hydrated) saveMessages(messages); }, [messages, hydrated]);
@@ -351,7 +359,7 @@ export default function ChatPage() {
       const res  = await fetch('/api/hajun?action=chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: msg, history, owner_key: ownerKey }),
+        body: JSON.stringify({ message: msg, history, owner_key: ownerKey, device_id: deviceId }),
       });
       const json = await res.json();
       if (json._error) {
