@@ -8,7 +8,14 @@ import { resolveCoreNullOwnerByAuthUserId } from '@/lib/identity/resolveCoreNull
 
 export const dynamic = 'force-dynamic';
 
-const COREHUB_API_URL = process.env.COREHUB_API_URL;
+function coreHubBaseUrl(): string {
+  const raw = process.env.COREHUB_API_URL || '';
+  return raw
+    .replace(/\/+$/, '')
+    .replace(/\/api\/corehub\/facts$/, '')
+    .replace(/\/api\/auth\/handoffs$/, '');
+}
+const COREHUB_API_URL = coreHubBaseUrl();
 
 export async function POST(request: Request) {
   const traceId = crypto.randomUUID();
