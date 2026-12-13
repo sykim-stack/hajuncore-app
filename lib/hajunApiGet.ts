@@ -265,6 +265,48 @@ export async function GET(req: Request) {
       }, { status: 200 });
     }
 
+    // 인코딩 오염 진단: hajun_messages 최근 N건의 content를 직접 실측
+    if (action === 'diagnose_encoding') {
+      const limit = Number(searchParams.get('limit') || '20');
+      const rows = await supabaseGet(
+        `hajun_messages?order=created_at.desc&limit=${limit}&select=id,content,author_type,msg_type,created_at`
+      );
+      if (rows?._error) return Response.json({ _error: rows._error, traceId: createTraceId() }, { status: 200 });
+      const messages = Array.isArray(rows) ? rows : [];
+
+      // 깨진 코드포인트 패턴 감지 (인코딩 오염 지표)
+      const mojibakePatterns = [
+        /\uFFFD/,                    // U+FFFD replacement char
+        /[罪死]/,                    // "죄송"→"죄·死" 전형 패턴
+      ];
+
+      const diagnosed = messages.map((m: Record<string, unknown>) => {
+        const content = String(m.content || '');
+        const hasMojibake = mojibakePatterns.some((re) => re.test(content));
+        return {
+          id: m.id,
+          author_type: m.author_type,
+          msg_type: m.msg_type,
+          created_at: m.created_at,
+          content_preview: content.slice(0, 80),
+          has_mojibake: hasMojibake,
+          content_length: content.length,
+        };
+      });
+
+      const mojibakeCount = diagnosed.filter((d) => d.has_mojibake).length;
+
+      return Response.json({
+        payload: {
+          checked_count: messages.length,
+          mojibake_count: mojibakeCount,
+          mojibake_rate: messages.length ? Math.round((mojibakeCount / messages.length) * 100) : 0,
+          samples: diagnosed.slice(0, 10),
+        },
+        traceId: createTraceId(),
+      }, { status: 200 });
+    }
+
     return Response.json({ _error: `알 수 없는 action: ${action}`, traceId: createTraceId() }, { status: 200 });
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);

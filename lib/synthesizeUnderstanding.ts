@@ -10,22 +10,33 @@ const GEMINI_KEY = process.env.GEMINI_API_KEY!;
 /** 맥락 본선 마당 — 상품 마당은 별선이므로 여기 넣지 않음 */
 const CORE_YARD_KEYS = ['gwanje', 'gaebal', 'brainpool'] as const;
 
-export async function fetchUnderstanding(): Promise<string> {
+export interface UnderstandingResult {
+  understanding: string;
+  knowledge_unit_ids: string[];
+}
+
+export async function fetchUnderstanding(): Promise<UnderstandingResult> {
   try {
     const data = await supabaseGet(
       'contexts?order=updated_at.desc&limit=1' +
-      '&select=understanding,last_synthesized_at,knowledge_unit_ids'
+        '&select=understanding,last_synthesized_at,knowledge_unit_ids'
     );
-    if (!data || data.length === 0) return '';
+    if (!data || data.length === 0) return { understanding: '', knowledge_unit_ids: [] };
     const row = data[0];
     const u = row.understanding;
-    if (!u) return '';
+    if (!u) return { understanding: '', knowledge_unit_ids: [] };
     const text = typeof u === 'string' ? u : (u.text || u.summary || JSON.stringify(u));
-    if (!text || !String(text).trim()) return '';
+    if (!text || !String(text).trim()) return { understanding: '', knowledge_unit_ids: [] };
+    const kuIds = Array.isArray(row.knowledge_unit_ids)
+      ? (row.knowledge_unit_ids as unknown[]).filter((id: unknown): id is string => typeof id === 'string')
+      : [];
     const when = row.last_synthesized_at ? String(row.last_synthesized_at).slice(0, 16) : '';
-    return when ? `${text}\n(종합 시점: ${when})` : String(text);
+    return {
+      understanding: when ? `${text}\n(종합 시점: ${when})` : String(text),
+      knowledge_unit_ids: kuIds,
+    };
   } catch {
-    return '';
+    return { understanding: '', knowledge_unit_ids: [] };
   }
 }
 
@@ -182,7 +193,7 @@ export async function synthesizeUnderstandingFromKnowledge(): Promise<{
       const room = m._room_name || m._room_key || '';
       const typ = m.msg_type || '';
       const who = m.author_name || m.author_type || '';
-      const body = String(m.content || '').slice(0, 140);
+      const body = String(m.content || '').slice(0, 250);
       return `- [${date}] ${yard}/${room} (${typ}/${who}) ${body}`;
     })
     .join('\n');
@@ -195,6 +206,21 @@ export async function synthesizeUnderstandingFromKnowledge(): Promise<{
     .join('\n\n');
 
   if (!GEMINI_KEY) {
+    const existing = await supabaseGet(
+      'contexts?order=updated_at.desc&limit=1&select=understanding'
+    );
+    const existingUnderstanding = existing?.[0]?.understanding || '';
+    const hasExistingNormal = Boolean(existingUnderstanding && String(existingUnderstanding).trim().length > 100);
+    if (hasExistingNormal) {
+      // Gemini 키가 없어도 기존 정상 understanding이 있으면 fallback으로 덮어쓰지 않고 보존
+      return {
+        understanding: String(existingUnderstanding),
+        knowledge_unit_ids: kuIds,
+        yard_message_ids: yardIds,
+        skipped: true,
+        reason: '기존 정상 understanding 보존 (Gemini 키 없음)',
+      };
+    }
     const fallback =
       `최근 원본을 반영한 현재 이해 (KU ${pickedKU.length} · 마당메시지 ${pickedYard.length}).\n` +
       sourceBlock.slice(0, 1400);
