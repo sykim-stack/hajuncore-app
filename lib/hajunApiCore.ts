@@ -190,13 +190,18 @@ export async function fetchMindWorldSummary(): Promise<string> {
   }
 }
 
-export async function fetchOpportunities(ownerKey: string): Promise<{ text: string; ids: string[] }> {
-  if (!ownerKey) return { text: '', ids: [] };
+export async function fetchOpportunities(
+  ownerKey: string,
+  token = ''
+): Promise<{ text: string; ids: string[] }> {
+  // CoreHub는 owner_key 쿼리를 받지 않는다. corehub_session/Supabase 토큰을
+  // Bearer로 전달하면 매핑된 owner_key 집합으로 스코프된다.
+  if (!ownerKey || !token) return { text: '', ids: [] };
   try {
-    const res = await fetch(
-      `${COREHUB_URL}/api/corehub/opportunities?owner_key=${encodeURIComponent(ownerKey)}`,
-      { headers: { 'Content-Type': 'application/json' }, cache: 'no-store' }
-    );
+    const res = await fetch(`${COREHUB_URL}/api/corehub/opportunities`, {
+      headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+    });
     if (!res.ok) return { text: '', ids: [] };
     const json = await res.json();
     const items = json.data || [];
@@ -204,8 +209,8 @@ export async function fetchOpportunities(ownerKey: string): Promise<{ text: stri
     const top = items.slice(0, 3);
     const ids = top.map((o: { id: string }) => o.id);
     const text = top
-      .map((o: { title?: string; description?: string; opportunity_type?: string }) =>
-        `- ${o.title || o.description || '발견된 기회'} (${o.opportunity_type || 'opportunity'})`
+      .map((o: { payload?: { message?: string }; opportunity_type?: string }) =>
+        `- ${o.payload?.message || '발견된 기회'} (${o.opportunity_type || 'opportunity'})`
       )
       .join('\n');
     return { text, ids };
@@ -214,14 +219,21 @@ export async function fetchOpportunities(ownerKey: string): Promise<{ text: stri
   }
 }
 
-export async function consumeOpportunities(ids: string[], outcome = 'shown'): Promise<void> {
-  if (!ids.length) return;
+export async function consumeOpportunities(
+  ids: string[],
+  outcome = 'shown',
+  token = ''
+): Promise<void> {
+  if (!ids.length || !token) return;
   try {
     await Promise.all(ids.map(id =>
-      fetch(`${COREHUB_URL}/api/corehub/opportunities?id=${id}`, {
+      fetch(`${COREHUB_URL}/api/corehub/opportunities`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ outcome }),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ opportunity_id: id, outcome }),
       })
     ));
   } catch { /* ignore */ }
