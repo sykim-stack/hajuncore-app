@@ -180,6 +180,23 @@ async function ensureListingDraftFromPass(params: {
   return draftSaved.data?.[0] || null;
 }
 
+
+function corehubTokenFromRequest(req: Request): string {
+  const authorization = req.headers.get('authorization') || '';
+  const match = authorization.match(/^Bearer\s+(\S+)$/i);
+  if (match) return match[1];
+  const cookie = (req.headers.get('cookie') || '')
+    .split(';')
+    .map((part) => part.trim())
+    .find((part) => part.startsWith('corehub_session='));
+  if (!cookie) return '';
+  try {
+    return decodeURIComponent(cookie.slice('corehub_session='.length));
+  } catch {
+    return '';
+  }
+}
+
 export async function POST(req: Request) {
   const { searchParams } = new URL(req.url);
   const action = searchParams.get('action');
@@ -293,7 +310,7 @@ export async function POST(req: Request) {
         return Response.json({ _error: 'NVIDIA_API_KEY / GROQ_API_KEY / GEMINI_API_KEY 중 하나 필요', traceId }, { status: 200 });
       }
       const [contextSummary, mindWorldSummary, opportunities, understandingText] = await Promise.all([
-        fetchContextSummary(), fetchMindWorldSummary(), fetchOpportunities(owner_key), fetchUnderstanding(),
+        fetchContextSummary(), fetchMindWorldSummary(), fetchOpportunities(owner_key, corehubTokenFromRequest(req)), fetchUnderstanding(),
       ]);
 
       // Hermes Phase 0 — 판단·제안만. 실행 금지 (ADR-HERMES-000)
@@ -311,7 +328,7 @@ export async function POST(req: Request) {
       const groqResult = await callGroq(systemPrompt, message.trim(), history);
       if (groqResult._error) return Response.json({ _error: groqResult._error, traceId }, { status: 200 });
       const { reply, observations } = parseReply(groqResult.text || '');
-      if (opportunities.ids.length > 0) consumeOpportunities(opportunities.ids, 'shown');
+      if (opportunities.ids.length > 0) consumeOpportunities(opportunities.ids, 'shown', corehubTokenFromRequest(req));
       saveConversation({
         source_ai: 'HajunAI',
         original_message: `[사용자] ${message}\n[HajunAI] ${reply}`,
