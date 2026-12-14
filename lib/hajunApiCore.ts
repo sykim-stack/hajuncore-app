@@ -190,16 +190,43 @@ export async function fetchMindWorldSummary(): Promise<string> {
   }
 }
 
+
+// 로그인 없는 owner_key 경로용 서버-서버 비밀 (CoreHub COREHUB_SERVER_SECRET과 동일 값).
+// BRAINPOOL은 로그인 없이 시작하므로 발견 조회도 로그인 없이 동작해야 한다.
+function corehubServerSecret(): string {
+  return (process.env.COREHUB_SERVER_SECRET || process.env.COREHUB_FACTS_SECRET || '').trim();
+}
+
+function opportunityAuth(ownerKey: string, token: string):
+  | { url: string; headers: Record<string, string>; ownerKey: string }
+  | null {
+  if (token) {
+    return {
+      url: `${COREHUB_URL}/api/corehub/opportunities`,
+      headers: { Authorization: `Bearer ${token}` },
+      ownerKey: '',
+    };
+  }
+  const secret = corehubServerSecret();
+  if (!ownerKey || !secret) return null;
+  return {
+    url: `${COREHUB_URL}/api/corehub/opportunities?owner_key=${encodeURIComponent(ownerKey)}`,
+    headers: { 'x-corehub-secret': secret },
+    ownerKey,
+  };
+}
+
 export async function fetchOpportunities(
   ownerKey: string,
   token = ''
 ): Promise<{ text: string; ids: string[] }> {
   // CoreHub는 owner_key 쿼리를 받지 않는다. corehub_session/Supabase 토큰을
   // Bearer로 전달하면 매핑된 owner_key 집합으로 스코프된다.
-  if (!ownerKey || !token) return { text: '', ids: [] };
+  const auth = opportunityAuth(ownerKey, token);
+  if (!auth) return { text: '', ids: [] };
   try {
-    const res = await fetch(`${COREHUB_URL}/api/corehub/opportunities`, {
-      headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
+    const res = await fetch(auth.url, {
+      headers: { Accept: 'application/json', ...auth.headers },
       cache: 'no-store',
     });
     if (!res.ok) return { text: '', ids: [] };
@@ -222,18 +249,24 @@ export async function fetchOpportunities(
 export async function consumeOpportunities(
   ids: string[],
   outcome = 'shown',
-  token = ''
+  token = '',
+  ownerKey = ''
 ): Promise<void> {
-  if (!ids.length || !token) return;
+  const auth = opportunityAuth(ownerKey, token);
+  if (!ids.length || !auth) return;
   try {
     await Promise.all(ids.map(id =>
       fetch(`${COREHUB_URL}/api/corehub/opportunities`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+          ...auth.headers,
         },
-        body: JSON.stringify({ opportunity_id: id, outcome }),
+        body: JSON.stringify({
+          opportunity_id: id,
+          outcome,
+          ...(auth.ownerKey ? { owner_key: auth.ownerKey } : {}),
+        }),
       })
     ));
   } catch { /* ignore */ }

@@ -592,7 +592,7 @@ export async function POST(req: Request) {
       const groqResult = await callGroq(systemPrompt, message.trim(), history);
       if (groqResult._error) return Response.json({ _error: groqResult._error, traceId }, { status: 200 });
       const { reply, observations } = parseReply(groqResult.text || '');
-      if (opportunities.ids.length > 0) consumeOpportunities(opportunities.ids, 'shown', corehubTokenFromRequest(req));
+      if (opportunities.ids.length > 0) consumeOpportunities(opportunities.ids, 'shown', corehubTokenFromRequest(req), owner_key);
 
       // 메스(Hermes) 보조 분석 — 하준아이의 이해를 보완함 (선택적, 실패해도 하준아이 응답 유지)
       let hermesInsight = '';
