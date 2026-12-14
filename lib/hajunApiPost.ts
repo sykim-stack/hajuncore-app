@@ -328,7 +328,7 @@ export async function POST(req: Request) {
       const groqResult = await callGroq(systemPrompt, message.trim(), history);
       if (groqResult._error) return Response.json({ _error: groqResult._error, traceId }, { status: 200 });
       const { reply, observations } = parseReply(groqResult.text || '');
-      if (opportunities.ids.length > 0) consumeOpportunities(opportunities.ids, 'shown', corehubTokenFromRequest(req));
+      if (opportunities.ids.length > 0) consumeOpportunities(opportunities.ids, 'shown', corehubTokenFromRequest(req), owner_key);
       saveConversation({
         source_ai: 'HajunAI',
         original_message: `[사용자] ${message}\n[HajunAI] ${reply}`,
