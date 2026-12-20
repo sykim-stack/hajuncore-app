@@ -5,6 +5,7 @@
 // 성공 시 httpOnly corehub_session 쿠키를 심고 owner_key를 반환한다.
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { resolveCoreNullOwnerByAuthUserId } from '@/lib/identity/resolveCoreNullOwner';
+import { allowedOwnerKeys, gateCookieHeader } from '@/lib/hajunGate';
 
 export const dynamic = 'force-dynamic';
 
@@ -92,5 +93,10 @@ export async function POST(request: Request) {
     'Set-Cookie',
     `corehub_session=${encodeURIComponent(handoff.session_token)}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${maxAge}${secure}`,
   );
+  // 비공개 게이트: 허용 목록(HAJUNAI_OWNER_KEYS)에 있는 owner만 게이트 쿠키도 받는다.
+  if (allowedOwnerKeys().includes(resolved.ownerKey)) {
+    const gate = gateCookieHeader(`owner:${resolved.ownerKey}`);
+    if (gate) response.headers.append('Set-Cookie', gate);
+  }
   return response;
 }
