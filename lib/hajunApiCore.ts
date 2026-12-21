@@ -316,7 +316,8 @@ export async function saveConversation(payload: {
 async function callGeminiChat(
   systemPrompt: string,
   userMessage: string,
-  history: Array<{ role: string; content: string }>
+  history: Array<{ role: string; content: string }>,
+  signal?: AbortSignal
 ): Promise<{ text?: string; _error?: string }> {
   if (!GEMINI_KEY) return { _error: 'GEMINI_API_KEY 미설정 (다른 제공자도 사용 불가)' };
 
@@ -339,6 +340,7 @@ async function callGeminiChat(
         contents,
         generationConfig: { temperature: 0.4, maxOutputTokens: 2500 },
       }),
+      signal,
     }
   );
   if (!res.ok) return { _error: `Gemini 오류: ${await res.text()}` };
@@ -355,7 +357,8 @@ async function callGeminiChat(
 
 async function callGroqOnce(
   model: string,
-  messages: Array<{ role: string; content: string }>
+  messages: Array<{ role: string; content: string }>,
+  signal?: AbortSignal
 ): Promise<{ text?: string; _error?: string }> {
   if (!GROQ_KEY) return { _error: 'GROQ_API_KEY 미설정' };
   const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -370,6 +373,7 @@ async function callGroqOnce(
       temperature: 0.4,
       max_tokens: 2500,
     }),
+    signal,
   });
   if (!res.ok) {
     const errText = await res.text();
@@ -380,7 +384,11 @@ async function callGroqOnce(
   return { text };
 }
 
-/** 우선순위: NVIDIA(관제·개발 동일) → Groq → Gemini */
+/**
+ * 채팅 모델 호출 — 제공자 동시 경합 + 개별 타임아웃.
+ * 기존 순차 방식은 NVIDIA(실측 145~285초)부터 기다려 Vercel 함수 한도 안에
+ * 답이 돌아오지 못했다. 빠른 제공자가 먼저 답하면 그 답을 쓴다.
+ */
 export async function callGroq(
   systemPrompt: string,
   userMessage: string,
@@ -393,15 +401,32 @@ export async function callGroq(
   ];
 
   const errors: string[] = [];
+  const attempt = async (
+    label: string,
+    run: (signal: AbortSignal) => Promise<{ text?: string; _error?: string }>,
+    timeoutMs = 45_000
+  ): Promise<string> => {
+    try {
+      const r = await run(AbortSignal.timeout(timeoutMs));
+      if (r.text && r.text.trim()) return r.text;
+      throw new Error(r._error || `${label}: empty`);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      errors.push(`${label}: ${msg.slice(0, 160)}`);
+      throw e;
+    }
+  };
 
+  const wave1: Array<Promise<string>> = [];
+  if (GEMINI_KEY) {
+    wave1.push(attempt('gemini', (signal) => callGeminiChat(systemPrompt, userMessage, history, signal)));
+  }
+  if (GROQ_KEY) {
+    const firstGroq = GROQ_MODEL_CANDIDATES[0];
+    if (firstGroq) wave1.push(attempt(`Groq(${firstGroq})`, (signal) => callGroqOnce(firstGroq, messages, signal)));
+  }
   if (NVIDIA_KEY) {
-    const nvidiaModels = Array.from(new Set([
-      NVIDIA_MODEL,
-      'meta/llama-3.3-70b-instruct',
-      'meta/llama-3.1-70b-instruct',
-      'google/gemma-2-9b-it',
-    ].filter(Boolean)));
-    for (const model of nvidiaModels) {
+    wave1.push(attempt(`NVIDIA(${NVIDIA_MODEL})`, async (signal) => {
       const res = await fetch(`${NVIDIA_BASE.replace(/\/$/, '')}/chat/completions`, {
         method: 'POST',
         headers: {
@@ -409,38 +434,35 @@ export async function callGroq(
           Authorization: `Bearer ${NVIDIA_KEY}`,
         },
         body: JSON.stringify({
-          model,
+          model: NVIDIA_MODEL,
           messages,
           temperature: 0.4,
           max_tokens: 2500,
           stream: false,
         }),
+        signal,
       });
-      if (res.ok) {
-        const data = await res.json();
-        const text = (data.choices?.[0]?.message?.content || '').trim();
-        if (text) return { text };
-        errors.push(`NVIDIA(${model}): empty`);
-      } else {
-        errors.push(`NVIDIA(${model}): ${(await res.text()).slice(0, 120)}`);
-      }
-    }
+      if (!res.ok) return { _error: (await res.text()).slice(0, 160) };
+      const data = await res.json();
+      return { text: (data.choices?.[0]?.message?.content || '').trim() };
+    }));
   }
 
+  if (wave1.length > 0) {
+    try {
+      return { text: await Promise.any(wave1) };
+    } catch { /* 전부 실패 — 아래 후보로 한 번 더 */ }
+  }
+
+  // 2차: 남은 Groq 후보를 짧게 순차 시도
   if (GROQ_KEY) {
-    const tried = new Set<string>();
-    for (const model of GROQ_MODEL_CANDIDATES) {
-      if (tried.has(model)) continue;
-      tried.add(model);
-      const result = await callGroqOnce(model, messages);
-      if (result.text) return { text: result.text };
-      if (result._error) errors.push(result._error);
+    for (const model of GROQ_MODEL_CANDIDATES.slice(1, 4)) {
+      try {
+        const text = await attempt(`Groq(${model})`, (signal) => callGroqOnce(model, messages, signal), 10_000);
+        return { text };
+      } catch { /* 다음 후보 */ }
     }
   }
-
-  const gemini = await callGeminiChat(systemPrompt, userMessage, history);
-  if (gemini.text) return { text: gemini.text };
-  if (gemini._error) errors.push(gemini._error);
 
   return {
     _error: `채팅 모델 전부 실패: ${errors.slice(0, 3).join(' | ')}`,
