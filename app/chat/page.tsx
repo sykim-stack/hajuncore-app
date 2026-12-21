@@ -371,7 +371,7 @@ export default function ChatPage() {
       });
       const json = await res.json();
       if (json._error) {
-        setMessages(prev => [...prev, { role: 'assistant', content: `오류: ${json._error}` }]);
+        setMessages(prev => [...prev, { role: 'assistant', content: json._error === 'hajunai_private' ? (json.message || '로그인이 만료됐어요. 아래 안내에서 다시 로그인해 주세요.') : `오류: ${json._error}` }]);
       } else {
         const hermesRaw = json.hermes;
         const hermes: HermesInfo | undefined =
@@ -420,7 +420,7 @@ export default function ChatPage() {
       if (json._error) {
         setMessages(prev => [...prev, {
           role: 'assistant',
-          content: `메스 실행 오류: ${json._error}\n(메스가 설치된 PC에서 연 화면에서만 동작합니다. 배포본에는 메스가 없습니다.)`,
+          content: json._error === 'hajunai_private' ? (json.message || '로그인이 만료됐어요. 아래 안내에서 다시 로그인해 주세요.') : `메스 실행 오류: ${json._error}\n(메스가 설치된 PC에서 연 화면에서만 동작합니다. 배포본에는 메스가 없습니다.)`,
         }]);
         return;
       }
