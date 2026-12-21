@@ -596,7 +596,8 @@ export async function POST(req: Request) {
 
       // 메스(Hermes) 보조 분석 — 하준아이의 이해를 보완함 (선택적, 실패해도 하준아이 응답 유지)
       let hermesInsight = '';
-      try {
+      // 배포본에는 메스(PC 로컬)가 없다. HERMES_BASE_URL이 있을 때만 보조 분석을 기다린다.
+      if (process.env.HERMES_BASE_URL) try {
         const hermesResult = await hermesRun({
           prompt: `[HajunAI 대화 맥락]
 사용자 메시지 (현재 입력): "${message.trim()}"
@@ -634,7 +635,7 @@ HajunCore의 해석이 틀렸다면 지적하고, 메스 자신의 해석이 틀
 사용자 메시지와 HajunAI 응답, 그리고 위의 맥락 정보를 바탕으로 BRAINPOOL 세계에서 추가로 확인해야 할 사항이나 문제점을 분석해 주세요.
 참조 맥락 정보가 비어 있다면, 사용자 메시지와 HajunAI 응답만으로 분석해 주세요.`,
           source: 'hajun-chat-consultation',
-          timeout_ms: 600_000,
+          timeout_ms: 15_000,
         });
         if (!hermesResult._error && hermesResult.text) {
           hermesInsight = hermesResult.text.trim();
