@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import SessionExpiryGuard from '@/components/SessionExpiryGuard';
 import './globals.css';
 
 export const metadata: Metadata = {
@@ -10,7 +11,10 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="ko">
-      <body>{children}</body>
+      <body>
+        {children}
+        <SessionExpiryGuard />
+      </body>
     </html>
   );
 }
