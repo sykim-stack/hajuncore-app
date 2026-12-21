@@ -20,7 +20,7 @@
 
 export const HERMES_BASE_URL = process.env.HERMES_BASE_URL || 'http://127.0.0.1:9119';
 
-const DEFAULT_TIMEOUT_MS = 600_000;
+const DEFAULT_TIMEOUT_MS = 45_000;
 const EVENT_LOG_MAX = 400;
 const OPEN_TIMEOUT_MS = 15_000;
 
@@ -52,7 +52,7 @@ export interface HermesRunInput {
   cwd?: string;
   /** 세션 출처 표기. 기본 'gui'. */
   source?: string;
-  /** 전체 대기 한도(ms). 기본 600000. */
+  /** 전체 대기 한도(ms). 기본 45000. */
   timeout_ms?: number;
 }
 
@@ -85,7 +85,7 @@ function wsUrl(base: string, token: string): string {
 /** 백엔드 루트 HTML에 심어진 로컬 세션 토큰을 읽는다. (HTTP 1회, 파일 접근 아님) */
 export async function readSessionToken(): Promise<{ token?: string; _error?: string }> {
   try {
-    const res = await fetch(HERMES_BASE_URL + '/', { cache: 'no-store' });
+    const res = await fetch(HERMES_BASE_URL + '/', { cache: 'no-store', signal: AbortSignal.timeout(5_000) });
     const html = await res.text();
     const m = html.match(/__HERMES_SESSION_TOKEN__="([^"]+)"/);
     if (!m) {
@@ -107,7 +107,7 @@ export async function readSessionToken(): Promise<{ token?: string; _error?: str
 export async function hermesHealth(): Promise<HermesHealth> {
   const out: HermesHealth = { reachable: false, base_url: HERMES_BASE_URL };
   try {
-    const res = await fetch(HERMES_BASE_URL + '/api/health', { cache: 'no-store' });
+    const res = await fetch(HERMES_BASE_URL + '/api/health', { cache: 'no-store', signal: AbortSignal.timeout(5_000) });
     const j = (await res.json()) as Json;
     out.reachable = j?.ok === true;
     out.version = typeof j?.version === 'string' ? j.version : undefined;
@@ -131,10 +131,12 @@ export async function hermesRun(input: HermesRunInput): Promise<HermesRunResult>
   }
 
   const startedAt = Date.now();
-  const timeoutMs =
+  const timeoutMs = Math.min(
     typeof input.timeout_ms === 'number' && input.timeout_ms > 0
       ? input.timeout_ms
-      : DEFAULT_TIMEOUT_MS;
+      : DEFAULT_TIMEOUT_MS,
+    55_000,
+  );
 
   const tok = await readSessionToken();
   if (!tok.token) return { _error: tok._error };

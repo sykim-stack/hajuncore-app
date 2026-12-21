@@ -22,7 +22,7 @@ export function proxy(request: NextRequest) {
       {
         _error: 'hajunai_private',
         message: '로그인이 만료됐어요. 하준아이는 비공개 공간이라 다시 로그인해야 이어서 쓸 수 있어요.',
-        login_url: `/login?next=${encodeURIComponent(pathname)}`,
+        login_url: '/login?next=%2F',
       },
       { status: 401, headers: { 'Cache-Control': 'no-store' } },
     );

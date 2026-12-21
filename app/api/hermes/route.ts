@@ -22,6 +22,7 @@ import { hermesHealth, hermesRun } from '@/lib/hermesClient';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 /** lib/hajunApiCore.createTraceId 와 같은 형식 — 이 라우트는 core 를 import 하지 않는다. */
 function createTraceId() {
@@ -53,6 +54,13 @@ export async function POST(request: Request) {
 
   if (!prompt.trim()) {
     return Response.json({ _error: 'prompt 가 필요합니다', traceId }, { status: 200 });
+  }
+
+  if (!process.env.HERMES_BASE_URL) {
+    return Response.json(
+      { _error: '메스는 연결된 PC 환경에서만 동작합니다. 배포본에서는 사용할 수 없어요.', traceId },
+      { status: 200 }
+    );
   }
 
   const result = await hermesRun({

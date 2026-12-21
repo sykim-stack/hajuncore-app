@@ -40,8 +40,12 @@ async function callGroqWithFallback(
   ].filter(Boolean) as string[];
   const errors: string[] = [];
   const tried = new Set<string>();
+  // 보조 호출 전체 마감: 후보를 순차로 기다려도 함수 한도(60초) 안에 오류로 끝난다.
+  const deadline = Date.now() + 50_000;
+  const remainingMs = () => deadline - Date.now();
   if (GROQ_KEY) {
     for (const model of candidates) {
+      if (remainingMs() <= 0) { errors.push('보조 모델 호출 시간 초과'); break; }
       if (tried.has(model)) continue;
       tried.add(model);
       try {
@@ -54,6 +58,7 @@ async function callGroqWithFallback(
             temperature: opts?.temperature ?? 0.4,
             max_tokens: opts?.max_tokens ?? 1200,
           }),
+          signal: AbortSignal.timeout(Math.max(1_000, Math.min(10_000, remainingMs()))),
         });
         if (!res.ok) {
           errors.push(`${model}: ${(await res.text()).slice(0, 120)}`);
@@ -70,7 +75,7 @@ async function callGroqWithFallback(
   } else {
     errors.push('GROQ_API_KEY 미설정');
   }
-  if (GEMINI_KEY) {
+  if (GEMINI_KEY && remainingMs() > 0) {
     try {
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_KEY}`,
@@ -84,6 +89,7 @@ async function callGroqWithFallback(
               maxOutputTokens: opts?.max_tokens ?? 1200,
             },
           }),
+          signal: AbortSignal.timeout(Math.max(1_000, Math.min(15_000, remainingMs()))),
         }
       );
       if (res.ok) {
@@ -259,10 +265,17 @@ export async function POST(req: Request) {
         sourceType: typeof source.msg_type === 'string' ? source.msg_type : undefined,
         sourceCreatedAt: typeof source.created_at === 'string' ? source.created_at : undefined,
       });
+      // 배포본에는 메스(PC 로컬)가 없다. 없으면 기다리지 않고 바로 안내한다.
+      if (!process.env.HERMES_BASE_URL) {
+        return Response.json({
+          _error: '맥락 뷰 분석은 메스가 연결된 환경에서만 동작합니다. 배포본에서는 사용할 수 없어요.',
+          traceId,
+        }, { status: 200 });
+      }
       const run = await hermesRun({
         prompt,
         source: 'hajun-context-view-analysis',
-        timeout_ms: 600_000,
+        timeout_ms: 45_000,
       });
       if (run._error || !run.text) {
         return Response.json({ _error: run._error || 'Hermes 분석 결과가 비어 있습니다', traceId }, { status: 200 });
@@ -776,6 +789,7 @@ HajunCore의 해석이 틀렸다면 지적하고, 메스 자신의 해석이 틀
               temperature: 0.7,
               max_tokens: 400,
             }),
+            signal: AbortSignal.timeout(10_000),
           });
           if (res.ok) {
             const data = await res.json();
