@@ -25,7 +25,7 @@ export default function CoreHandoffPage() {
       method: 'POST',
       cache: 'no-store',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ticket }),
+      body: JSON.stringify({ ticket, owner_key: localStorage.getItem('corenull_owner_key') || undefined }),
     })
       .then(async (response) => {
         const result = await response.json().catch(() => null);

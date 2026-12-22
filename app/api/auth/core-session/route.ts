@@ -4,7 +4,7 @@
 // 해석하며, 매핑이 없으면 owner_link_required로 거부한다(자동 생성·병합 없음).
 // 성공 시 httpOnly corehub_session 쿠키를 심고 owner_key를 반환한다.
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
-import { resolveCoreNullOwnerByAuthUserId } from '@/lib/identity/resolveCoreNullOwner';
+import { claimOrCreateOwner } from '@/lib/identity/resolveCoreNullOwner';
 import { allowedOwnerKeys, gateCookieHeader } from '@/lib/hajunGate';
 
 export const dynamic = 'force-dynamic';
@@ -20,7 +20,7 @@ const COREHUB_API_URL = coreHubBaseUrl();
 
 export async function POST(request: Request) {
   const traceId = crypto.randomUUID();
-  let body: { ticket?: unknown };
+  let body: { ticket?: unknown; owner_key?: unknown };
   try {
     body = await request.json();
   } catch {
@@ -71,9 +71,9 @@ export async function POST(request: Request) {
     return Response.json({ _error: 'owner_mapping_unavailable', traceId }, { status: 503 });
   }
 
-  const resolved = await resolveCoreNullOwnerByAuthUserId(supabase, handoff.auth_user_id);
+  const resolved = await claimOrCreateOwner(supabase, handoff.auth_user_id, body?.owner_key);
   if (!resolved.ok) {
-    const status = resolved.error === 'owner_link_required' ? 409 : 503;
+    const status = 503;
     return Response.json({ _error: resolved.error, traceId }, { status });
   }
 

@@ -33,9 +33,14 @@ function LoginInner() {
           method: 'POST',
           cache: 'no-store',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ access_token: token }),
+          body: JSON.stringify({ access_token: token, owner_key: localStorage.getItem('corenull_owner_key') || undefined }),
         });
         if (res.ok) {
+          const result = await res.json().catch(() => null);
+          const ownerKey = result?.data?.owner_key;
+          if (typeof ownerKey === 'string' && ownerKey) {
+            localStorage.setItem('corenull_owner_key', ownerKey);
+          }
           window.location.replace(next);
           return;
         }
