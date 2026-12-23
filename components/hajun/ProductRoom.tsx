@@ -7,6 +7,7 @@ import {
   MSG_TYPE_LABEL, MSG_TYPE_COLOR, MsgType, YARD_LABEL,
 } from '@/types/hajun';
 import { isValidationPending, normalizeInternalCode } from '@/lib/productWarehouse';
+import { mergeImageUrls, validateProductImage, type ProductImageKind } from '@/lib/productImages';
 
 type DecisionValue = 'pass' | 'hold' | 'reject';
 type ContentWorkStatus = 'pending' | 'source' | 'editing' | 'draft' | 'review' | 'approved';
@@ -86,6 +87,9 @@ function displayCode(code: string) {
 function parseImageUrls(text: string): string[] {
   return text.split(/\n+/).map((s) => s.trim()).filter((s) => /^https?:\/\//i.test(s));
 }
+function asUrlList(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((u): u is string => typeof u === 'string' && /^https?:\/\//i.test(u)) : [];
+}
 
 type Cand = { id: string; content: string; metadata?: Record<string, unknown> | null; decision_status?: string | null };
 
@@ -113,6 +117,9 @@ export default function ProductRoom({ yardKey, roomKey }: { yardKey: string; roo
   const [titleDraft, setTitleDraft] = useState('');
   const [salePrice, setSalePrice] = useState('');
   const [imageUrlsText, setImageUrlsText] = useState('');
+  const [thumbnailUrl, setThumbnailUrl] = useState('');
+  const [detailImageUrls, setDetailImageUrls] = useState<string[]>([]);
+  const [uploadingKind, setUploadingKind] = useState<ProductImageKind | ''>('');
   const [detailText, setDetailText] = useState('');
   const [channelCafe24, setChannelCafe24] = useState('');
   const [titleSuggestions, setTitleSuggestions] = useState<string[]>([]);
@@ -332,6 +339,34 @@ export default function ProductRoom({ yardKey, roomKey }: { yardKey: string; roo
     } finally { setSuggesting(false); }
   };
 
+  const uploadImages = async (kind: ProductImageKind, files: FileList | null) => {
+    if (!files?.length) return;
+    if (!currentCode) { setErrMsg('상품을 먼저 선택하세요.'); return; }
+    const picked = kind === 'thumbnail' ? [files[0]] : Array.from(files);
+    setUploadingKind(kind); setErrMsg(''); setOkMsg('');
+    try {
+      const urls: string[] = [];
+      for (const file of picked) {
+        const invalid = validateProductImage({ type: file.type, size: file.size });
+        if (invalid) { setErrMsg(invalid); return; }
+        const form = new FormData();
+        form.append('file', file);
+        form.append('kind', kind);
+        form.append('internal_code', currentCode);
+        const res = await fetch('/api/product-image', { method: 'POST', body: form });
+        if (res.status === 401) { window.location.href = `/login?next=${encodeURIComponent(window.location.pathname)}`; return; }
+        const json = await res.json();
+        if (json._error) { setErrMsg(json._error); return; }
+        if (json.payload?.url) urls.push(json.payload.url);
+      }
+      if (kind === 'thumbnail' && urls[0]) setThumbnailUrl(urls[0]);
+      if (kind === 'detail' && urls.length) setDetailImageUrls((prev) => mergeImageUrls({ details: [...prev, ...urls] }));
+      setOkMsg(kind === 'thumbnail' ? '썸네일 등록됨. 초안 저장을 눌러 남기세요.' : `상세 이미지 ${urls.length}장 등록됨. 초안 저장을 눌러 남기세요.`);
+    } catch {
+      setErrMsg('이미지 업로드에 실패했어요. 연결을 확인하고 다시 시도해 주세요.');
+    } finally { setUploadingKind(''); }
+  };
+
   const saveContentNote = async () => {
     if (!room || !currentCode || posting) { setErrMsg('상품을 선택하세요.'); return; }
     const title = titleDraft.trim();
@@ -349,7 +384,9 @@ export default function ProductRoom({ yardKey, roomKey }: { yardKey: string; roo
             entity_type: 'listing_content', internal_code: currentCode, status: 'editing',
             title_draft: title || null,
             sale_price: salePrice.trim() ? Number(salePrice.replace(/[^0-9]/g, '')) || salePrice.trim() : null,
-            image_urls: parseImageUrls(imageUrlsText),
+            image_urls: mergeImageUrls({ thumbnail: thumbnailUrl, details: detailImageUrls, extra: parseImageUrls(imageUrlsText) }),
+            thumbnail_image_url: thumbnailUrl || null,
+            detail_image_urls: detailImageUrls,
             detail_text: detailText.trim() || null,
             thumbnail_status: thumbStatus, detail_status: detailStatus, target_malls: [],
           },
@@ -383,7 +420,9 @@ export default function ProductRoom({ yardKey, roomKey }: { yardKey: string; roo
             status: nxt === 'approved' ? 'ready' : 'editing',
             title_draft: titleDraft.trim() || null,
             sale_price: salePrice.trim() ? Number(salePrice.replace(/[^0-9]/g, '')) || salePrice.trim() : null,
-            image_urls: parseImageUrls(imageUrlsText),
+            image_urls: mergeImageUrls({ thumbnail: thumbnailUrl, details: detailImageUrls, extra: parseImageUrls(imageUrlsText) }),
+            thumbnail_image_url: thumbnailUrl || null,
+            detail_image_urls: detailImageUrls,
             detail_text: detailText.trim() || null,
             thumbnail_status: nextThumb, detail_status: nextDetail, target_malls: [], work_kind: kind,
           },
@@ -426,9 +465,11 @@ export default function ProductRoom({ yardKey, roomKey }: { yardKey: string; roo
             status: 'published',
             title_draft: title,
             sale_price: priceNum,
-            image_urls: parseImageUrls(imageUrlsText).length
-              ? parseImageUrls(imageUrlsText)
-              : (Array.isArray(message.metadata?.image_urls) ? message.metadata.image_urls : []),
+            image_urls: mergeImageUrls({ thumbnail: thumbnailUrl, details: detailImageUrls, extra: parseImageUrls(imageUrlsText) }).length
+              ? mergeImageUrls({ thumbnail: thumbnailUrl, details: detailImageUrls, extra: parseImageUrls(imageUrlsText) })
+              : asUrlList(message.metadata?.image_urls),
+            thumbnail_image_url: thumbnailUrl || (typeof message.metadata?.thumbnail_image_url === 'string' ? message.metadata.thumbnail_image_url : null),
+            detail_image_urls: detailImageUrls.length ? detailImageUrls : asUrlList(message.metadata?.detail_image_urls),
             detail_text: detailText.trim()
               || (typeof message.metadata?.detail_text === 'string' ? message.metadata.detail_text : null),
             thumbnail_status: thumb,
@@ -550,8 +591,12 @@ export default function ProductRoom({ yardKey, roomKey }: { yardKey: string; roo
       const sp = c?.metadata?.sale_price;
       if (typeof sp === 'number' && sp > 0) setSalePrice(String(sp));
       else if (typeof sp === 'string' && sp.trim()) setSalePrice(sp.trim());
-      const imgs = c?.metadata?.image_urls;
-      if (Array.isArray(imgs) && imgs.length) setImageUrlsText(imgs.filter((u: unknown) => typeof u === 'string').join('\n'));
+      const imgs = asUrlList(c?.metadata?.image_urls);
+      const cThumb = typeof c?.metadata?.thumbnail_image_url === 'string' ? c.metadata.thumbnail_image_url : '';
+      const cDetails = asUrlList(c?.metadata?.detail_image_urls);
+      setThumbnailUrl(cThumb || imgs[0] || '');
+      setDetailImageUrls(cDetails.length ? cDetails : imgs.slice(1));
+      setImageUrlsText('');
       const dt = c?.metadata?.detail_text;
       if (typeof dt === 'string' && dt.trim()) setDetailText(dt);
       // also restore from latest listing_content in room messages
@@ -567,8 +612,11 @@ export default function ProductRoom({ yardKey, roomKey }: { yardKey: string; roo
           const sp2 = mm.metadata?.sale_price;
           if (typeof sp2 === 'number' && sp2 > 0) setSalePrice(String(sp2));
           else if (typeof sp2 === 'string' && sp2.trim()) setSalePrice(sp2.trim());
-          const imgs2 = mm.metadata?.image_urls;
-          if (Array.isArray(imgs2) && imgs2.length) setImageUrlsText(imgs2.filter((u: unknown) => typeof u === 'string').join('\n'));
+          const imgs2 = asUrlList(mm.metadata?.image_urls);
+          const mThumb = typeof mm.metadata?.thumbnail_image_url === 'string' ? mm.metadata.thumbnail_image_url : '';
+          const mDetails = asUrlList(mm.metadata?.detail_image_urls);
+          if (mThumb || imgs2.length) setThumbnailUrl(mThumb || imgs2[0] || '');
+          if (mDetails.length || imgs2.length > 1) setDetailImageUrls(mDetails.length ? mDetails : imgs2.slice(1));
           const dt2 = mm.metadata?.detail_text;
           if (typeof dt2 === 'string' && dt2.trim()) setDetailText(dt2);
           break;
@@ -703,12 +751,49 @@ export default function ProductRoom({ yardKey, roomKey }: { yardKey: string; roo
                   ))}
                 </div>
               )}
-              <input style={{ ...S.input, marginBottom: 8 }} value={titleDraft} onChange={(e) => setTitleDraft(e.target.value)} placeholder="상품명 초안" />
+              <div style={{ fontSize: 11, color: 'var(--text3)', marginBottom: 4 }}>상품명 ({titleDraft.length}자) — 검색어 앞, 핵심 먼저</div>
+              <input style={{ ...S.input, marginBottom: 8, fontSize: 16, padding: '10px 12px' }} value={titleDraft} onChange={(e) => setTitleDraft(e.target.value)} placeholder="상품명 초안" />
               <input style={{ ...S.input, marginBottom: 8, width: 180 }} value={salePrice} onChange={(e) => setSalePrice(e.target.value.replace(/[^0-9]/g, ''))} placeholder="판매가 (원)" inputMode="numeric" />
-              <div style={{ fontSize: 11, color: 'var(--text3)', marginBottom: 6 }}>이미지 URL (한 줄에 하나, https://…) — 바이너리 첨부 금지</div>
-              <textarea style={{ ...S.textarea, minHeight: 56, marginBottom: 8 }} value={imageUrlsText} onChange={(e) => setImageUrlsText(e.target.value)} placeholder={"https://example.com/thumb.jpg\nhttps://example.com/detail1.jpg"} />
+              <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text2)', margin: '4px 0 6px' }}>썸네일 이미지</div>
+              {thumbnailUrl ? (
+                <div style={{ marginBottom: 8 }}>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src={thumbnailUrl} alt="썸네일 미리보기" style={{ width: '100%', maxWidth: 320, aspectRatio: '1 / 1', objectFit: 'cover', borderRadius: 8, border: '1px solid var(--border)', display: 'block' }} />
+                  <div style={{ ...S.btnRow, marginTop: 6 }}>
+                    <label style={{ ...S.submitBtn, background: '#39C5CF', display: 'inline-block' }}>
+                      {uploadingKind === 'thumbnail' ? '올리는 중...' : '썸네일 교체'}
+                      <input type="file" accept="image/*" hidden disabled={!currentCode || !!uploadingKind} onChange={(e) => { void uploadImages('thumbnail', e.target.files); e.target.value = ''; }} />
+                    </label>
+                    <button type="button" style={{ ...S.submitBtn, background: 'var(--bg3)', color: 'var(--text2)' }} onClick={() => setThumbnailUrl('')}>빼기</button>
+                  </div>
+                </div>
+              ) : (
+                <label style={{ ...S.submitBtn, background: '#39C5CF', display: 'inline-block', marginBottom: 8, ...(!currentCode || !!uploadingKind ? S.submitOff : {}) }}>
+                  {uploadingKind === 'thumbnail' ? '올리는 중...' : '썸네일 사진 고르기'}
+                  <input type="file" accept="image/*" hidden disabled={!currentCode || !!uploadingKind} onChange={(e) => { void uploadImages('thumbnail', e.target.files); e.target.value = ''; }} />
+                </label>
+              )}
+              <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text2)', margin: '4px 0 6px' }}>상세 이미지</div>
+              {detailImageUrls.length > 0 && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(96px, 1fr))', gap: 8, marginBottom: 8 }}>
+                  {detailImageUrls.map((url) => (
+                    <div key={url}>
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={url} alt="상세 이미지 미리보기" style={{ width: '100%', aspectRatio: '1 / 1', objectFit: 'cover', borderRadius: 8, border: '1px solid var(--border)', display: 'block' }} />
+                      <button type="button" style={{ ...S.submitBtn, background: 'var(--bg3)', color: 'var(--text2)', padding: '5px 10px', fontSize: 11, marginTop: 4, width: '100%' }}
+                        onClick={() => setDetailImageUrls((prev) => prev.filter((u) => u !== url))}>빼기</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <label style={{ ...S.submitBtn, background: '#39C5CF', display: 'inline-block', marginBottom: 8, ...(!currentCode || !!uploadingKind ? S.submitOff : {}) }}>
+                {uploadingKind === 'detail' ? '올리는 중...' : '상세 사진 고르기 (여러 장)'}
+                <input type="file" accept="image/*" multiple hidden disabled={!currentCode || !!uploadingKind} onChange={(e) => { void uploadImages('detail', e.target.files); e.target.value = ''; }} />
+              </label>
+              <div style={{ fontSize: 11, color: 'var(--text3)', marginBottom: 6 }}>이미지 URL로 넣기 (선택, 한 줄에 하나)</div>
+              <textarea style={{ ...S.textarea, minHeight: 44, marginBottom: 8 }} value={imageUrlsText} onChange={(e) => setImageUrlsText(e.target.value)} placeholder={"https://example.com/extra.jpg"} />
               <div style={{ fontSize: 11, color: 'var(--text3)', marginBottom: 6 }}>상세 본문 (detail_text)</div>
-              <textarea style={{ ...S.textarea, minHeight: 90, marginBottom: 8 }} value={detailText} onChange={(e) => setDetailText(e.target.value)} placeholder="판매용 상세 설명 (원문 복제 금지, 재구성)" />
+              <textarea style={{ ...S.textarea, minHeight: 130, marginBottom: 8, fontSize: 16 }} value={detailText} onChange={(e) => setDetailText(e.target.value)} placeholder="판매용 상세 설명 (원문 복제 금지, 재구성)" />
               <div style={{ fontSize: 11, color: 'var(--text3)', marginBottom: 6 }}>채널 상품번호 (게시 시 channel_ids)</div>
               <input style={{ ...S.input, marginBottom: 8, width: 220 }} value={channelCafe24} onChange={(e) => setChannelCafe24(e.target.value.trim())} placeholder="cafe24 product_no (선택)" />
               <div style={{ fontSize: 11, color: 'var(--text3)', marginBottom: 8 }}>1차 게시 게이트: 상품명 + 판매가 + 이미지 승인 + 사람 게시</div>
