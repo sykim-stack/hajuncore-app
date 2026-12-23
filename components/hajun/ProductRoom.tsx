@@ -6,6 +6,7 @@ import {
   HajunRoom, HajunMessage,
   MSG_TYPE_LABEL, MSG_TYPE_COLOR, MsgType, YARD_LABEL,
 } from '@/types/hajun';
+import { isValidationPending, normalizeInternalCode } from '@/lib/productWarehouse';
 
 type DecisionValue = 'pass' | 'hold' | 'reject';
 type ContentWorkStatus = 'pending' | 'source' | 'editing' | 'draft' | 'review' | 'approved';
@@ -86,11 +87,13 @@ function parseImageUrls(text: string): string[] {
   return text.split(/\n+/).map((s) => s.trim()).filter((s) => /^https?:\/\//i.test(s));
 }
 
-type Cand = { id: string; content: string; metadata?: Record<string, unknown> | null };
+type Cand = { id: string; content: string; metadata?: Record<string, unknown> | null; decision_status?: string | null };
 
 export default function ProductRoom({ yardKey, roomKey }: { yardKey: string; roomKey: string }) {
   const isValidationRoom = yardKey === 'product_validation' && roomKey === 'product_validation';
   const isDiscoveryRoom = yardKey === 'product_validation' && roomKey === 'product_discovery';
+  const isMarketResearchRoom = yardKey === 'product_validation' && roomKey === 'market_research';
+  const isApprovedRoom = yardKey === 'product_validation' && roomKey === 'approved_products';
   const isListingQueueRoom = yardKey === 'product_listing' && roomKey === 'listing_queue';
   const isListingContentRoom = yardKey === 'product_listing' && roomKey === 'listing_content';
 
@@ -117,19 +120,37 @@ export default function ProductRoom({ yardKey, roomKey }: { yardKey: string; roo
   const [thumbStatus, setThumbStatus] = useState<ContentWorkStatus>('pending');
   const [detailStatus, setDetailStatus] = useState<ContentWorkStatus>('pending');
   const [nameByCode, setNameByCode] = useState<Record<string, string>>({});
+  const [loadError, setLoadError] = useState('');
+  const [manualCode, setManualCode] = useState('');
+  const [manualName, setManualName] = useState('');
+  const [manualCost, setManualCost] = useState('');
+  const [manualShipping, setManualShipping] = useState('');
+  const [manualUrl, setManualUrl] = useState('');
+  const [manualImageUrl, setManualImageUrl] = useState('');
   const bottomRef = useRef<HTMLDivElement>(null);
   const currentCode = pickedCode;
 
   const load = useCallback(async () => {
     setLoading(true);
+    setLoadError('');
     const listRes = await fetch(`/api/hajun?action=room_list&yard=${yardKey}`);
     const listJson = await listRes.json();
+    if (listRes.status === 401 || listJson._error === 'hajunai_private') {
+      window.location.href = `/login?next=${encodeURIComponent(window.location.pathname)}`;
+      return;
+    }
+    if (listJson._error) { setLoadError(listJson._error); setLoading(false); return; }
     const rooms: HajunRoom[] = listJson.payload?.rooms || [];
     const found = rooms.find((r) => r.key === roomKey);
-    if (!found) { setLoading(false); return; }
+    if (!found) { setLoadError(`방을 찾을 수 없습니다: ${yardKey}/${roomKey}`); setLoading(false); return; }
     setRoom(found);
     const viewRes = await fetch(`/api/hajun?action=view_room&room_id=${found.id}`);
     const viewJson = await viewRes.json();
+    if (viewRes.status === 401 || viewJson._error === 'hajunai_private') {
+      window.location.href = `/login?next=${encodeURIComponent(window.location.pathname)}`;
+      return;
+    }
+    if (viewJson._error) setLoadError(viewJson._error);
     const loaded: HajunMessage[] = viewJson.payload?.messages || [];
     setMessages(loaded);
 
@@ -151,14 +172,15 @@ export default function ProductRoom({ yardKey, roomKey }: { yardKey: string; roo
         }
         setNameByCode(map);
         if (yardKey === 'product_validation') {
-          setCandidates(list);
-          setCandidateCount(list.length);
-          setCandidateError(list.length ? '' : '상품 후보가 없습니다.');
+          const visible = roomKey === 'product_validation'
+            ? list.filter((c) => isValidationPending(c.decision_status))
+            : list;
+          setCandidates(visible);
+          setCandidateCount(visible.length);
+          setCandidateError(visible.length ? '' : (roomKey === 'product_validation' ? '검증 대기 상품이 없습니다.' : '상품 후보가 없습니다.'));
         }
       } catch (e) {
-        if (yardKey === 'product_validation') {
-          setCandidateError(e instanceof Error ? e.message : '후보 조회 실패');
-        }
+        setCandidateError(e instanceof Error ? e.message : '후보 조회 실패');
       }
     }
 
@@ -430,6 +452,73 @@ export default function ProductRoom({ yardKey, roomKey }: { yardKey: string; roo
     } finally { setPosting(false); }
   };
 
+  const submitCandidate = async () => {
+    if (!room || posting) return;
+    const internalCode = normalizeInternalCode(manualCode);
+    const name = manualName.trim();
+    if (!internalCode || !name) { setErrMsg('온채널 코드와 상품명이 필요합니다.'); return; }
+    setPosting(true); setErrMsg(''); setOkMsg('');
+    try {
+      const cost = manualCost.trim() ? Number(manualCost.replace(/[^0-9]/g, '')) : null;
+      const shipping = manualShipping.trim() ? Number(manualShipping.replace(/[^0-9]/g, '')) : null;
+      const lines = [
+        `상품명: ${name}`,
+        `코드: ${displayCode(internalCode)}`,
+        cost ? `공급가: ${cost}원` : '',
+        shipping != null && manualShipping.trim() ? `배송비: ${shipping}원` : '',
+        manualUrl.trim() ? `원본: ${manualUrl.trim()}` : '',
+        content.trim(),
+      ].filter(Boolean);
+      const res = await fetch('/api/hajun?action=post_message', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          room_id: room.id, author_type: 'human', author_name: authorName || '상품발굴',
+          msg_type: 'doc_injection', content: lines.join('\n'), ref_ids: [],
+          metadata: {
+            entity_type: 'product_candidate', internal_code: internalCode,
+            source: internalCode.split(':')[0], source_product_code: displayCode(internalCode),
+            product_name: name, name,
+            cost_price: cost, supplier_shipping_fee: shipping,
+            source_url: manualUrl.trim() || null,
+            image_url: manualImageUrl.trim() || null,
+            captured_at: new Date().toISOString(), capture_method: 'manual',
+          },
+        }),
+      });
+      const json = await res.json();
+      if (json._error) setErrMsg(json._error);
+      else {
+        setOkMsg(json.duplicate ? '이미 있는 상품입니다. 기존 후보를 그대로 둡니다.' : '상품 후보 등록됨');
+        setManualCode(''); setManualName(''); setManualCost(''); setManualShipping('');
+        setManualUrl(''); setManualImageUrl(''); setContent('');
+        await load();
+      }
+    } finally { setPosting(false); }
+  };
+
+  const submitMarketResearch = async () => {
+    if (!room || posting || !currentCode) { setErrMsg('상품을 선택하세요.'); return; }
+    if (!content.trim()) { setErrMsg('시장조사 내용을 입력하세요.'); return; }
+    setPosting(true); setErrMsg(''); setOkMsg('');
+    try {
+      const res = await fetch('/api/hajun?action=post_message', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          room_id: room.id, author_type: 'human', author_name: authorName || '시장조사',
+          msg_type: 'doc_injection', content: content.trim(),
+          ref_ids: pickedCandidateId ? [pickedCandidateId] : [],
+          metadata: {
+            entity_type: 'market_research', internal_code: currentCode,
+            captured_at: new Date().toISOString(),
+          },
+        }),
+      });
+      const json = await res.json();
+      if (json._error) setErrMsg(json._error);
+      else { setOkMsg('시장조사 저장됨'); setContent(''); await load(); }
+    } finally { setPosting(false); }
+  };
+
   const submit = async () => {
     if (!room || !content.trim() || posting) return;
     setPosting(true); setErrMsg('');
@@ -448,7 +537,7 @@ export default function ProductRoom({ yardKey, roomKey }: { yardKey: string; roo
   };
 
   if (loading) return <div style={S.page}><Sidebar /><main style={S.main}><div style={S.empty}>로딩...</div></main></div>;
-  if (!room) return <div style={S.page}><Sidebar /><main style={S.main}><div style={S.empty}>방을 찾을 수 없습니다.</div></main></div>;
+  if (!room) return <div style={S.page}><Sidebar /><main style={S.main}><div style={S.empty}>{loadError || '방을 찾을 수 없습니다.'}</div></main></div>;
 
   const productSelect = (
     <select style={S.select} value={pickedCandidateId} onChange={(e) => {
@@ -509,6 +598,7 @@ export default function ProductRoom({ yardKey, roomKey }: { yardKey: string; roo
           <div style={S.title}>{room.name}</div>
         </div>
         <div style={S.body}>
+          {loadError && <div style={S.errMsg}>⚠ {loadError}</div>}
           {messages.length === 0 && <div style={S.empty}>메시지가 없습니다.</div>}
           {messages.map((m) => {
             const entity = String(m.metadata?.entity_type || '');
@@ -541,6 +631,42 @@ export default function ProductRoom({ yardKey, roomKey }: { yardKey: string; roo
           <div ref={bottomRef} />
         </div>
         <div style={S.compose}>
+          {isDiscoveryRoom && (
+            <div style={S.decisionBox}>
+              <div style={S.decisionTitle}>상품 후보 등록</div>
+              <div style={S.decisionHint}>온채널 코드만 넣어도 됩니다. 같은 코드는 중복 등록되지 않습니다.</div>
+              <input style={{ ...S.input, marginBottom: 8 }} value={manualCode} onChange={(e) => setManualCode(e.target.value)} placeholder="온채널 코드 (예: CH5390239)" />
+              <input style={{ ...S.input, marginBottom: 8 }} value={manualName} onChange={(e) => setManualName(e.target.value)} placeholder="상품명" />
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+                <input style={{ ...S.input, width: 160 }} value={manualCost} onChange={(e) => setManualCost(e.target.value.replace(/[^0-9]/g, ''))} placeholder="공급가 (원)" inputMode="numeric" />
+                <input style={{ ...S.input, width: 160 }} value={manualShipping} onChange={(e) => setManualShipping(e.target.value.replace(/[^0-9]/g, ''))} placeholder="배송비 (원)" inputMode="numeric" />
+              </div>
+              <input style={{ ...S.input, marginBottom: 8 }} value={manualUrl} onChange={(e) => setManualUrl(e.target.value)} placeholder="원본 URL (선택)" />
+              <input style={{ ...S.input, marginBottom: 8 }} value={manualImageUrl} onChange={(e) => setManualImageUrl(e.target.value)} placeholder="이미지 URL (선택)" />
+              <button type="button" style={{ ...S.submitBtn, ...(!manualCode.trim() || !manualName.trim() || posting ? S.submitOff : {}) }}
+                disabled={!manualCode.trim() || !manualName.trim() || posting} onClick={submitCandidate}>
+                후보 등록
+              </button>
+            </div>
+          )}
+          {isMarketResearchRoom && (
+            <div style={S.decisionBox}>
+              <div style={S.decisionTitle}>시장조사 연결</div>
+              <div style={S.decisionHint}>{currentCode ? `대상: ${displayCode(currentCode)}` : '대상 미선택'} · 후보 {candidateCount}개</div>
+              {candidateError && <div style={S.errMsg}>⚠ {candidateError}</div>}
+              {productSelect}
+              <button type="button" style={{ ...S.submitBtn, ...(!currentCode || !content.trim() || posting ? S.submitOff : {}) }}
+                disabled={!currentCode || !content.trim() || posting} onClick={submitMarketResearch}>
+                시장조사 저장
+              </button>
+            </div>
+          )}
+          {isApprovedRoom && (
+            <div style={S.decisionBox}>
+              <div style={S.decisionTitle}>승인 상품</div>
+              <div style={S.decisionHint}>검증방에서 pass한 상품이 자동으로 여기에 남고, 등록대기방으로 넘어갑니다.</div>
+            </div>
+          )}
           {isValidationRoom && (
             <div style={S.decisionBox}>
               <div style={S.decisionTitle}>상품 검증 결정</div>
@@ -613,6 +739,7 @@ export default function ProductRoom({ yardKey, roomKey }: { yardKey: string; roo
             <div style={S.decisionBox}>
               <div style={S.decisionTitle}>등록대기</div>
               <div style={S.decisionHint}>draft 카드에서 「콘텐츠 작업 시작」을 누르면 콘텐츠 방으로 이동합니다.</div>
+              {candidateError && <div style={S.errMsg}>⚠ {candidateError}</div>}
               {productSelect}
               <input style={{ ...S.input, marginTop: 8 }} value={titleDraft} onChange={(e) => setTitleDraft(e.target.value)} placeholder="상품명 초안 (선택)" />
               <input style={{ ...S.input, marginTop: 8, width: 180 }} value={salePrice} onChange={(e) => setSalePrice(e.target.value.replace(/[^0-9]/g, ''))} placeholder="판매가 (원, 선택)" inputMode="numeric" />
@@ -620,8 +747,8 @@ export default function ProductRoom({ yardKey, roomKey }: { yardKey: string; roo
           )}
           <input style={{ ...S.input, width: 160, marginBottom: 8 }} value={authorName} onChange={(e) => setAuthorName(e.target.value)} placeholder="작성자" />
           <textarea style={S.textarea} value={content} onChange={(e) => setContent(e.target.value)}
-            placeholder={isValidationRoom ? '검증 사유 (선택)' : isListingContentRoom ? '작업 메모 (선택)' : '메시지...'} />
-          {!isValidationRoom && !isListingContentRoom && (
+            placeholder={isValidationRoom ? '검증 사유 (선택)' : isListingContentRoom ? '작업 메모 (선택)' : isDiscoveryRoom ? '상품 메모 (선택)' : isMarketResearchRoom ? '시장조사 내용 (가격, 경쟁 상품, 링크 등)' : '메시지...'} />
+          {!isValidationRoom && !isListingContentRoom && !isDiscoveryRoom && !isMarketResearchRoom && !isApprovedRoom && (
             <button style={{ ...S.submitBtn, ...(!content.trim() || posting ? S.submitOff : {}) }} disabled={!content.trim() || posting} onClick={submit}>
               {posting ? '저장 중...' : '방에 남기기'}
             </button>

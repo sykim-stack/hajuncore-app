@@ -173,7 +173,15 @@ async function ensureListingDraftFromPass(params: {
       `&order=created_at.desc&limit=1`
   );
   if (existing?._error) return null;
-  if (Array.isArray(existing) && existing.length > 0) return existing[0];
+  const published = await supabaseGet(
+    `hajun_messages?metadata->>entity_type=eq.listing_published` +
+      `&metadata->>internal_code=eq.${encodeURIComponent(internalCode)}&limit=1`
+  );
+  if (Array.isArray(published) && published.length > 0) return null;
+  if (Array.isArray(existing) && existing.length > 0) {
+    await ensureApprovedArchive({ decisionMessage, ref_ids, internalCode });
+    return existing[0];
+  }
   const listingRoom = await getRoomByKeys('product_listing', 'listing_queue');
   if ('_error' in listingRoom) return null;
   const decisionId = typeof decisionMessage.id === 'string' ? decisionMessage.id : '';
@@ -215,7 +223,44 @@ async function ensureListingDraftFromPass(params: {
     },
   });
   if (draftSaved._error) return null;
+  await ensureApprovedArchive({ decisionMessage, ref_ids, internalCode, productName });
   return draftSaved.data?.[0] || null;
+}
+
+async function ensureApprovedArchive(params: {
+  decisionMessage: Record<string, unknown>;
+  ref_ids: string[];
+  internalCode: string;
+  productName?: string;
+}) {
+  const { decisionMessage, ref_ids, internalCode } = params;
+  const existing = await supabaseGet(
+    `hajun_messages?metadata->>entity_type=eq.approved_product` +
+      `&metadata->>internal_code=eq.${encodeURIComponent(internalCode)}&limit=1`
+  );
+  if (Array.isArray(existing) && existing.length > 0) return existing[0];
+  const approvedRoom = await getRoomByKeys('product_validation', 'approved_products');
+  if ('_error' in approvedRoom) return null;
+  const decisionId = typeof decisionMessage.id === 'string' ? decisionMessage.id : '';
+  const shortCode = internalCode.replace(/^onchannel:/, '') || internalCode;
+  const saved = await insertHajunMessage({
+    room_id: approvedRoom.room.id,
+    author_type: 'ai',
+    author_name: 'HajunAI',
+    msg_type: 'work_result',
+    content: params.productName
+      ? `검증 통과 승인\n상품명: ${params.productName}\n코드: ${shortCode}`
+      : `검증 통과 승인\n코드: ${shortCode}`,
+    ref_ids: Array.from(new Set([decisionId, ...ref_ids].filter(Boolean))),
+    metadata: {
+      entity_type: 'approved_product',
+      internal_code: internalCode,
+      decision: 'pass',
+      product_name: params.productName || null,
+      source_decision_id: decisionId || null,
+    },
+  });
+  return saved.data?.[0] || null;
 }
 
 
@@ -477,6 +522,27 @@ export async function POST(req: Request) {
       }
       if (!Array.isArray(ref_ids)) return Response.json({ _error: 'ref_ids는 배열이어야 합니다', traceId }, { status: 200 });
       const safeMetadata = isProductMetadata(metadata) ? metadata : undefined;
+      const entityType = typeof safeMetadata?.entity_type === 'string' ? safeMetadata.entity_type : '';
+      const internalCode = typeof safeMetadata?.internal_code === 'string' ? safeMetadata.internal_code : '';
+      if (internalCode && (entityType === 'product_candidate' || entityType === 'listing_published')) {
+        const existing = await supabaseGet(
+          `hajun_messages?metadata->>entity_type=eq.${entityType}` +
+            `&metadata->>internal_code=eq.${encodeURIComponent(internalCode)}` +
+            `&order=created_at.desc&limit=1`
+        );
+        if (Array.isArray(existing) && existing.length > 0) {
+          if (entityType === 'listing_published') {
+            return Response.json(
+              { _error: `이미 게시 완료된 상품입니다: ${internalCode}`, payload: existing[0], duplicate: true, traceId },
+              { status: 200 }
+            );
+          }
+          return Response.json(
+            { payload: existing[0], duplicate: true, traceId },
+            { status: 200 }
+          );
+        }
+      }
       const saved = await insertHajunMessage({
         room_id, author_type, author_name, msg_type, content: content.trim(), ref_ids,
         ...(safeMetadata ? { metadata: safeMetadata } : {}),
