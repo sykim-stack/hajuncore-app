@@ -10,6 +10,9 @@ const ENTITY_TYPES = [
   'listing_content',
   'listing_published',
   'listing_title_suggestion',
+  'product_decision',
+  'validation_record',
+  'product_recommendation',
 ];
 
 async function sb(method: string, path: string, body?: unknown) {
@@ -70,8 +73,16 @@ export async function POST(req: Request) {
     const t = String((row.metadata as Record<string, unknown> | null)?.entity_type || '(none)');
     byEntity[t] = (byEntity[t] || 0) + 1;
   }
-  const targets = messages.filter((row) =>
-    ENTITY_TYPES.includes(String((row.metadata as Record<string, unknown> | null)?.entity_type || '')));
+  const warehouseYardIds = new Set(((yards.data as Array<Record<string, unknown>>) || [])
+    .filter((y) => ['product_validation', 'product_listing'].includes(String(y.key)))
+    .map((y) => String(y.id)));
+  const warehouseRoomIds = new Set(((rooms.data as Array<Record<string, unknown>>) || [])
+    .filter((r) => warehouseYardIds.has(String(r.yard_id)))
+    .map((r) => String(r.id)));
+  const isTarget = (row: Record<string, unknown>) =>
+    ENTITY_TYPES.includes(String((row.metadata as Record<string, unknown> | null)?.entity_type || '')) ||
+    warehouseRoomIds.has(String(row.room_id));
+  const targets = messages.filter(isTarget);
   const objects = await storageObjects();
   const summary = {
     mode,
@@ -80,6 +91,7 @@ export async function POST(req: Request) {
     messages_total: messages.length,
     by_entity: byEntity,
     target_messages: targets.length,
+    warehouse_rooms: warehouseRoomIds.size,
     storage_objects: objects.length,
   };
   if (mode === 'count') return Response.json(summary);
@@ -96,7 +108,6 @@ export async function POST(req: Request) {
     if (status < 300) deletedObjects = Array.isArray(data) ? data.length : objects.length;
   }
   const after = await allMessages();
-  const remaining = after.filter((row) =>
-    ENTITY_TYPES.includes(String((row.metadata as Record<string, unknown> | null)?.entity_type || ''))).length;
+  const remaining = after.filter(isTarget).length;
   return Response.json({ ...summary, deleted_messages: deleted, deleted_objects: deletedObjects, remaining_target_messages: remaining, remaining_storage_objects: (await storageObjects()).length });
 }
