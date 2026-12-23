@@ -94,6 +94,12 @@ export async function getProductMessages(internalCode?: string) {
   return supabaseGet(path);
 }
 
+export async function getProductTimelineMessages(internalCode: string) {
+  return supabaseGet(
+    `hajun_messages?metadata->>internal_code=eq.${encodeURIComponent(internalCode)}&order=created_at.asc`
+  );
+}
+
 export function groupProductCandidates(messages: Array<Record<string, unknown>>) {
   const grouped = new Map<string, Record<string, unknown>>();
   for (const message of messages) {

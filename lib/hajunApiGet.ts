@@ -4,6 +4,7 @@ import {
   getYardByKey,
   getRoomsByYardId,
   getProductMessages,
+  getProductTimelineMessages,
   groupProductCandidates,
   buildSnapshotSummary,
   buildSnapshotKeywords,
@@ -13,6 +14,7 @@ import {
   synthesizeUnderstandingFromKnowledge,
   supabaseGet,
 } from '@/lib/hajunApiCore';
+import { filterOpenListingDrafts, latestDecisionByCode } from '@/lib/productWarehouse';
 
 
 type CoreNullMediaRow = {
@@ -78,7 +80,21 @@ export async function GET(req: Request) {
     if (action === 'product_candidates') {
       const messages = await getProductMessages();
       if (messages?._error) return Response.json({ _error: messages._error, traceId: createTraceId() }, { status: 200 });
-      const candidates = groupProductCandidates((messages || []) as Array<Record<string, unknown>>);
+      const grouped = groupProductCandidates((messages || []) as Array<Record<string, unknown>>);
+      const decisionRows = await supabaseGet(
+        'hajun_messages?metadata->>entity_type=eq.product_validation_decision&order=created_at.asc'
+      );
+      const decisions = latestDecisionByCode(Array.isArray(decisionRows) ? decisionRows : []);
+      const candidates = grouped.map((candidate) => {
+        const metadata = (candidate.metadata || {}) as Record<string, unknown>;
+        const code = typeof metadata.internal_code === 'string' ? metadata.internal_code : '';
+        const latest = decisions.get(code);
+        return {
+          ...candidate,
+          decision_status: latest?.decision || null,
+          decided_at: latest?.decided_at || null,
+        };
+      });
       return Response.json({ payload: { candidates, count: candidates.length, source: 'hajun_messages' }, traceId: createTraceId() });
     }
 
@@ -93,7 +109,7 @@ export async function GET(req: Request) {
     if (action === 'product_timeline') {
       const internalCode = searchParams.get('internal_code');
       if (!internalCode) return Response.json({ _error: 'internal_code 필요', traceId: createTraceId() }, { status: 200 });
-      const messages = await getProductMessages(internalCode);
+      const messages = await getProductTimelineMessages(internalCode);
       if (messages?._error) return Response.json({ _error: messages._error, traceId: createTraceId() }, { status: 200 });
       return Response.json({ payload: { internal_code: internalCode, messages: messages || [], source: 'hajun_messages' }, traceId: createTraceId() });
     }
@@ -107,8 +123,15 @@ export async function GET(req: Request) {
       if (messages?._error) {
         return Response.json({ _error: messages._error, traceId: createTraceId() }, { status: 200 });
       }
+      const published = await supabaseGet(
+        'hajun_messages?metadata->>entity_type=eq.listing_published&order=created_at.desc'
+      );
+      const items = filterOpenListingDrafts(
+        Array.isArray(messages) ? messages : [],
+        Array.isArray(published) ? published : [],
+      );
       return Response.json({
-        payload: { items: messages || [], count: (messages || []).length, source: 'hajun_messages' },
+        payload: { items, count: items.length, source: 'hajun_messages' },
         traceId: createTraceId(),
       });
     }
